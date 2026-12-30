@@ -73,6 +73,12 @@ var (
 	maxSensitiveKeyLen  int
 )
 
+var (
+	pageTokenNames          = [...]string{"next", "prev", "previous", "pad", "eos", "eot", "bos", "unk", "cls", "sep", "mask"}
+	pageTokenCursorSuffixes = [...]string{"page", "sync", "continuation", "resume"}
+	pageTokenCursorPrefixes = [...]string{"next", "prev", "previous", "start", "newstart"}
+)
+
 func init() {
 	for k := range sensitiveKeys {
 		maxSensitiveKeyLen = max(maxSensitiveKeyLen, len(k))
@@ -248,10 +254,30 @@ func isSensitiveKey(k string) bool {
 	if rest == "" {
 		return false
 	}
-	if _, ok := sensitiveKeyNames[compactKey(rest)]; ok {
+	if isSensitiveKeyName(rest) {
 		return true
 	}
 	return isCompoundSensitiveKey(rest)
+}
+
+func isNonCredentialSegment(seg string) bool {
+	if len(seg) <= 64 {
+		var stack [64]byte
+		b := stack[:0]
+		for i := 0; i < len(seg); {
+			fc, sz, _, ok := foldRuneAt(seg, i)
+			if !ok {
+				b = append(b, seg[i:i+sz]...)
+			} else {
+				b = append(b, fc)
+			}
+			i += sz
+		}
+		_, excluded := nonCredentialSegments[string(b)]
+		return excluded
+	}
+	_, excluded := nonCredentialSegments[foldKeyASCII(seg)]
+	return excluded
 }
 
 func isCompoundSensitiveKey(k string) bool {
@@ -259,28 +285,41 @@ func isCompoundSensitiveKey(k string) bool {
 	if idx := strings.LastIndexAny(k, "_-."); idx >= 0 {
 		lastSeg = k[idx+1:]
 	}
-	if _, excluded := nonCredentialSegments[foldKeyASCII(lastSeg)]; excluded {
+	if isNonCredentialSegment(lastSeg) {
 		return false
+	}
+	if len(k) < 128 {
+		var cBuf [128]byte
+		var sBuf [128]bool
+		compact, starts, hasBoundary := splitCompoundKeyBuf(k, cBuf[:0], sBuf[:0])
+		if !hasBoundary || len(compact) == 0 {
+			return false
+		}
+		return hasCompoundKeySuffix(compact, starts)
 	}
 	compact, starts, hasBoundary := splitCompoundKey(k)
 	if !hasBoundary || compact == "" {
 		return false
 	}
+	return hasCompoundKeySuffix(compact, starts)
+}
+
+func hasCompoundKeySuffix[S ~[]byte | ~string](compact S, starts []bool) bool {
 	for _, name := range compoundKeySuffixes {
 		i := len(compact) - len(name)
-		if i > 0 && starts[i] && compact[i:] == name && (name != "token" || !isPageTokenKey(compact[:i], starts)) {
+		if i > 0 && starts[i] && asciiEqual(compact[i:], name) && (name != "token" || !isPageTokenKeyAny(compact[:i], starts)) {
 			return true
 		}
 	}
 	return false
 }
 
-func splitCompoundKey(k string) (compact string, starts []bool, hasBoundary bool) {
-	b, starts, sep := make([]byte, 0, len(k)), make([]bool, 0, len(k)), true
+func splitCompoundKeyBuf(k string, b []byte, starts []bool) (compact []byte, outStarts []bool, hasBoundary bool) {
+	sep := true
 	for i := 0; i < len(k); {
 		fc, sz, upper, ok := foldRuneAt(k, i)
 		if !ok {
-			return "", nil, false
+			return nil, nil, false
 		}
 		if sz == 1 && (fc == '_' || fc == '-' || fc == '.') {
 			sep, hasBoundary = true, true
@@ -288,33 +327,77 @@ func splitCompoundKey(k string) (compact string, starts []bool, hasBoundary bool
 			continue
 		}
 		if !('a' <= fc && fc <= 'z') && !('0' <= fc && fc <= '9') {
-			return "", nil, false
+			return nil, nil, false
 		}
 		hasBoundary = hasBoundary || upper
-		starts, b, sep = append(starts, sep || upper), append(b, fc), false
+		starts = append(starts, sep || upper)
+		b = append(b, fc)
+		sep = false
 		i += sz
 	}
+	return b, starts, hasBoundary
+}
+
+func splitCompoundKey(k string) (compact string, starts []bool, hasBoundary bool) {
+	b, starts, hasBoundary := splitCompoundKeyBuf(k, make([]byte, 0, len(k)), make([]bool, 0, len(k)))
 	return string(b), starts, hasBoundary
 }
 
-func isPageTokenKey(before string, starts []bool) bool {
-	switch before {
-	case "next", "prev", "previous", "pad", "eos", "eot", "bos", "unk", "cls", "sep", "mask":
-		return true
+func isPageTokenKeyAny[S ~[]byte | ~string](before S, starts []bool) bool {
+	for _, name := range pageTokenNames {
+		if asciiEqual(before, name) {
+			return true
+		}
 	}
-	for _, cursor := range []string{"page", "sync", "continuation", "resume"} {
-		if i := len(before) - len(cursor); i >= 0 && starts[i] && before[i:] == cursor {
-			switch before[:i] {
-			case "", "next", "prev", "previous", "start", "newstart":
+	for _, cursor := range pageTokenCursorSuffixes {
+		if i := len(before) - len(cursor); i >= 0 && starts[i] && asciiEqual(before[i:], cursor) {
+			if i == 0 {
 				return true
+			}
+			for _, prefix := range pageTokenCursorPrefixes {
+				if asciiEqual(before[:i], prefix) {
+					return true
+				}
 			}
 		}
 	}
 	return false
 }
 
+func asciiEqual[S ~[]byte | ~string](s S, want string) bool {
+	if len(s) != len(want) {
+		return false
+	}
+	for i := range len(want) {
+		if s[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func isWordByte(c byte) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_'
+}
+
+func isSensitiveKeyName(k string) bool {
+	if len(k) <= 128 {
+		var stack [128]byte
+		b := stack[:0]
+		for i := 0; i < len(k); {
+			fc, sz, _, ok := foldRuneAt(k, i)
+			if !ok {
+				b = append(b, k[i:i+sz]...)
+			} else if fc != '-' && fc != '_' && fc != '.' {
+				b = append(b, fc)
+			}
+			i += sz
+		}
+		_, ok := sensitiveKeyNames[string(b)]
+		return ok
+	}
+	_, ok := sensitiveKeyNames[compactKey(k)]
+	return ok
 }
 
 func isBareSensitiveKeyName(name string) bool {
@@ -336,7 +419,7 @@ func isBareSensitiveKeyName(name string) bool {
 	if prevSep {
 		return false
 	}
-	_, ok := sensitiveKeyNames[compactKey(name)]
+	ok := isSensitiveKeyName(name)
 	return ok
 }
 
