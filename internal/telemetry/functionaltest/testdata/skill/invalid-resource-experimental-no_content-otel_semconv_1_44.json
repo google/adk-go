@@ -31,6 +31,23 @@
                 "tool_call"
               ],
               "gen_ai.response.model": "mock",
+              "gen_ai.tool.definitions": [
+                {
+                  "description": "Lists all available skills with their names and descriptions.",
+                  "name": "list_skills",
+                  "type": "function"
+                },
+                {
+                  "description": "Loads the SKILL.md instructions for a given skill.",
+                  "name": "load_skill",
+                  "type": "function"
+                },
+                {
+                  "description": "Loads a resource file (e.g., from references/ or assets/) associated with the specified skill.",
+                  "name": "load_skill_resource",
+                  "type": "function"
+                }
+              ],
               "gen_ai.usage.cache_read.input_tokens": 40,
               "gen_ai.usage.input_tokens": 100,
               "gen_ai.usage.output_tokens": 25,
@@ -52,6 +69,23 @@
                     "tool_call"
                   ],
                   "gen_ai.response.model": "mock",
+                  "gen_ai.tool.definitions": [
+                    {
+                      "description": "Lists all available skills with their names and descriptions.",
+                      "name": "list_skills",
+                      "type": "function"
+                    },
+                    {
+                      "description": "Loads the SKILL.md instructions for a given skill.",
+                      "name": "load_skill",
+                      "type": "function"
+                    },
+                    {
+                      "description": "Loads a resource file (e.g., from references/ or assets/) associated with the specified skill.",
+                      "name": "load_skill_resource",
+                      "type": "function"
+                    }
+                  ],
                   "gen_ai.usage.cache_read.input_tokens": 40,
                   "gen_ai.usage.input_tokens": 100,
                   "gen_ai.usage.output_tokens": 25,
@@ -90,6 +124,23 @@
                 "tool_call"
               ],
               "gen_ai.response.model": "mock",
+              "gen_ai.tool.definitions": [
+                {
+                  "description": "Lists all available skills with their names and descriptions.",
+                  "name": "list_skills",
+                  "type": "function"
+                },
+                {
+                  "description": "Loads the SKILL.md instructions for a given skill.",
+                  "name": "load_skill",
+                  "type": "function"
+                },
+                {
+                  "description": "Loads a resource file (e.g., from references/ or assets/) associated with the specified skill.",
+                  "name": "load_skill_resource",
+                  "type": "function"
+                }
+              ],
               "gen_ai.usage.cache_read.input_tokens": 30,
               "gen_ai.usage.input_tokens": 70,
               "gen_ai.usage.output_tokens": 13,
@@ -111,6 +162,23 @@
                     "tool_call"
                   ],
                   "gen_ai.response.model": "mock",
+                  "gen_ai.tool.definitions": [
+                    {
+                      "description": "Lists all available skills with their names and descriptions.",
+                      "name": "list_skills",
+                      "type": "function"
+                    },
+                    {
+                      "description": "Loads the SKILL.md instructions for a given skill.",
+                      "name": "load_skill",
+                      "type": "function"
+                    },
+                    {
+                      "description": "Loads a resource file (e.g., from references/ or assets/) associated with the specified skill.",
+                      "name": "load_skill_resource",
+                      "type": "function"
+                    }
+                  ],
                   "gen_ai.usage.cache_read.input_tokens": 30,
                   "gen_ai.usage.input_tokens": 70,
                   "gen_ai.usage.output_tokens": 13,
@@ -149,6 +217,23 @@
                 "stop"
               ],
               "gen_ai.response.model": "mock",
+              "gen_ai.tool.definitions": [
+                {
+                  "description": "Lists all available skills with their names and descriptions.",
+                  "name": "list_skills",
+                  "type": "function"
+                },
+                {
+                  "description": "Loads the SKILL.md instructions for a given skill.",
+                  "name": "load_skill",
+                  "type": "function"
+                },
+                {
+                  "description": "Loads a resource file (e.g., from references/ or assets/) associated with the specified skill.",
+                  "name": "load_skill_resource",
+                  "type": "function"
+                }
+              ],
               "gen_ai.usage.cache_read.input_tokens": 60,
               "gen_ai.usage.input_tokens": 150,
               "gen_ai.usage.output_tokens": 50,
@@ -170,6 +255,23 @@
                     "stop"
                   ],
                   "gen_ai.response.model": "mock",
+                  "gen_ai.tool.definitions": [
+                    {
+                      "description": "Lists all available skills with their names and descriptions.",
+                      "name": "list_skills",
+                      "type": "function"
+                    },
+                    {
+                      "description": "Loads the SKILL.md instructions for a given skill.",
+                      "name": "load_skill",
+                      "type": "function"
+                    },
+                    {
+                      "description": "Loads a resource file (e.g., from references/ or assets/) associated with the specified skill.",
+                      "name": "load_skill_resource",
+                      "type": "function"
+                    }
+                  ],
                   "gen_ai.usage.cache_read.input_tokens": 60,
                   "gen_ai.usage.input_tokens": 150,
                   "gen_ai.usage.output_tokens": 50,

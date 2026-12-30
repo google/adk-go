@@ -39,7 +39,8 @@ type operationDetails struct {
 	// and converting a conversation for it buys nothing.
 	logger       log.Logger
 	eventEnabled bool
-	request      []contentAttr
+	spanRequest  []contentAttr
+	eventContent []contentAttr
 	eventRequest []attribute.KeyValue
 }
 
@@ -56,33 +57,60 @@ func newOperationDetails(ctx context.Context, span trace.Span) operationDetails 
 	return d
 }
 
-// noteLLMRequest records the messages of req, where content capture asks for
-// them. A model may edit the request it is given, so call it again once the
-// call has ended: the span and the event then describe the request as the
-// model left it. Messages that did not change are not encoded again.
+// noteLLMRequest records the request details of req: tool definitions whenever
+// a span or log listener is active (with parameter schemas only when content
+// capture is enabled for that signal), and messages/system instructions where
+// content capture asks for them. A model may edit the request it is given, so
+// call it again once the call has ended: the span and the event then describe
+// the request as the model left it. Unchanged content is not encoded again.
 func (d *operationDetails) noteLLMRequest(req *model.LLMRequest) {
 	if useLegacySchema() {
 		return
 	}
 	// After the sampling decision, not before: converting a whole conversation
 	// costs milliseconds, and on a span the sampler drops it buys nothing.
-	onSpan := d.span.IsRecording() && captureContentOnSpans()
-	onEvent := d.eventEnabled && getGenAICaptureMessageContent()
+	onSpan := d.span.IsRecording()
+	onEvent := d.eventEnabled
 	if !onSpan && !onEvent {
 		return
 	}
-	content := requestContent(req)
-	if contentAttrsEqual(content, d.request) {
-		return
+	spanContent := onSpan && captureContentOnSpans()
+	eventContent := onEvent && getGenAICaptureMessageContent()
+
+	var full, noContent []contentAttr
+	if spanContent || eventContent {
+		full = requestContent(req)
+		if defs := requestToolDefinitions(req, true); len(defs) > 0 {
+			full = append(full, contentAttr{genAIToolDefinitions, defs})
+		}
 	}
-	d.request = content
+	if (onSpan && !spanContent) || (onEvent && !eventContent) {
+		if defs := requestToolDefinitions(req, false); len(defs) > 0 {
+			noContent = []contentAttr{{genAIToolDefinitions, defs}}
+		}
+	}
+
 	if onSpan {
-		// ponytail: span attributes cannot be removed, so an edit that drops a
-		// message key, or grows it past the size limit, leaves the earlier value.
-		d.span.SetAttributes(spanContentAttributes(content)...)
+		want := noContent
+		if spanContent {
+			want = full
+		}
+		if !contentAttrsEqual(want, d.spanRequest) {
+			d.spanRequest = want
+			// ponytail: span attributes cannot be removed, so an edit that drops a
+			// message key, or grows it past the size limit, leaves the earlier value.
+			d.span.SetAttributes(spanContentAttributes(want)...)
+		}
 	}
 	if onEvent {
-		d.eventRequest = eventContentAttributes(content)
+		want := noContent
+		if eventContent {
+			want = full
+		}
+		if !contentAttrsEqual(want, d.eventContent) {
+			d.eventContent = want
+			d.eventRequest = eventContentAttributes(want)
+		}
 	}
 }
 
@@ -103,9 +131,16 @@ func contentAttrsEqual(a, b []contentAttr) bool {
 		case partList:
 			yv, ok := y.value.(partList)
 			return ok && slicesDeepEqual(xv, yv, partEqual)
+		case toolDefinitionList:
+			yv, ok := y.value.(toolDefinitionList)
+			return ok && slicesDeepEqual(xv, yv, toolDefinitionEqual)
 		}
 		return reflect.DeepEqual(x.value, y.value)
 	})
+}
+
+func toolDefinitionEqual(x, y toolDefinition) bool {
+	return x.Type == y.Type && x.Name == y.Name && x.Description == y.Description && rawJSONEqual(x.Parameters, y.Parameters)
 }
 
 func messageEqual(x, y chatMessage) bool {
@@ -174,8 +209,8 @@ func (d *operationDetails) emit(ctx context.Context, params GenerateContentParam
 		attrs = append(attrs, errortype.Attribute(result.Error))
 	}
 	attrs = append(attrs, generateContentResultAttributes(result)...)
+	attrs = append(attrs, d.eventRequest...)
 	if getGenAICaptureMessageContent() {
-		attrs = append(attrs, d.eventRequest...)
 		attrs = append(attrs, eventContentAttributes(responseContent(result))...)
 	}
 	record := log.Record{}

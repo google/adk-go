@@ -52,6 +52,13 @@
                   "gen_ai.request.model": "mock",
                   "gen_ai.response.finish_reasons": [
                     "error"
+                  ],
+                  "gen_ai.tool.definitions": [
+                    {
+                      "description": "Signal that this agent has completed its delegated task. Call this when you have finished your delegated task.",
+                      "name": "finish_task",
+                      "type": "function"
+                    }
                   ]
                 },
                 "status": "ERROR",
@@ -68,6 +75,13 @@
                       "gen_ai.request.model": "mock",
                       "gen_ai.response.finish_reasons": [
                         "error"
+                      ],
+                      "gen_ai.tool.definitions": [
+                        {
+                          "description": "Signal that this agent has completed its delegated task. Call this when you have finished your delegated task.",
+                          "name": "finish_task",
+                          "type": "function"
+                        }
                       ]
                     }
                   }

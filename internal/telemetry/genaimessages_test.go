@@ -30,6 +30,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
@@ -895,6 +896,8 @@ func TestContentValueMatchesJSON(t *testing.T) {
 		{"blob, filled", filled[blobPart]()},
 		{"uri, filled", filled[uriPart]()},
 		{"tool response, filled", filled[toolResponsePart]()},
+		{"tool definition, filled", toolDefinitionList{filled[toolDefinition]()}},
+		{"tool definition without description or parameters", toolDefinition{Type: "google_search", Name: "google_search"}},
 		{"message, filled", messageList{filled[chatMessage]()}},
 		{"invalid UTF-8", textPart{Type: partTypeText, Content: "a\xff\xfeb\xe2\x82"}},
 		{"text", textPart{Type: partTypeText, Content: "hi"}},
@@ -948,4 +951,292 @@ func filled[T any]() T {
 		}
 	}
 	return v
+}
+
+func TestRequestToolDefinitions(t *testing.T) {
+	largeInt := int64(1)<<53 + 1
+	var typedNilSchema *genai.Schema
+
+	tests := []struct {
+		name              string
+		req               *model.LLMRequest
+		includeParameters bool
+		want              []any
+	}{
+		{
+			name:              "nil request",
+			req:               nil,
+			includeParameters: true,
+			want:              nil,
+		},
+		{
+			name:              "nil config",
+			req:               &model.LLMRequest{},
+			includeParameters: true,
+			want:              nil,
+		},
+		{
+			name:              "empty and nil tool entries skipped",
+			req:               &model.LLMRequest{Config: &genai.GenerateContentConfig{Tools: []*genai.Tool{nil, {FunctionDeclarations: []*genai.FunctionDeclaration{nil}}}}},
+			includeParameters: true,
+			want:              nil,
+		},
+		{
+			name: "function declarations with ParametersJsonSchema and content capture on",
+			req: &model.LLMRequest{
+				Config: &genai.GenerateContentConfig{
+					Tools: []*genai.Tool{{
+						FunctionDeclarations: []*genai.FunctionDeclaration{{
+							Name:        "get_weather",
+							Description: "Gets the weather.",
+							ParametersJsonSchema: map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"city": map[string]any{"type": "string"},
+									"id":   largeInt,
+								},
+								"required": []string{"city"},
+							},
+						}},
+					}},
+				},
+			},
+			includeParameters: true,
+			want: []any{
+				map[string]any{
+					"type":        "function",
+					"name":        "get_weather",
+					"description": "Gets the weather.",
+					"parameters": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"city": map[string]any{"type": "string"},
+							"id":   largeInt,
+						},
+						"required": []any{"city"},
+					},
+				},
+			},
+		},
+		{
+			name: "function declarations omit parameters when content capture is off",
+			req: &model.LLMRequest{
+				Config: &genai.GenerateContentConfig{
+					Tools: []*genai.Tool{{
+						FunctionDeclarations: []*genai.FunctionDeclaration{{
+							Name:        "get_weather",
+							Description: "Gets the weather.",
+							ParametersJsonSchema: map[string]any{
+								"type": "object",
+							},
+						}},
+					}},
+				},
+			},
+			includeParameters: false,
+			want: []any{
+				map[string]any{
+					"type":        "function",
+					"name":        "get_weather",
+					"description": "Gets the weather.",
+				},
+			},
+		},
+		{
+			name: "Parameters takes precedence over ParametersJsonSchema",
+			req: &model.LLMRequest{
+				Config: &genai.GenerateContentConfig{
+					Tools: []*genai.Tool{{
+						FunctionDeclarations: []*genai.FunctionDeclaration{{
+							Name: "prefer_params",
+							Parameters: &genai.Schema{
+								Type: genai.TypeObject,
+								Properties: map[string]*genai.Schema{
+									"a": {Type: genai.TypeString},
+								},
+							},
+							ParametersJsonSchema: map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"b": map[string]any{"type": "integer"},
+								},
+							},
+						}},
+					}},
+				},
+			},
+			includeParameters: true,
+			want: []any{
+				map[string]any{
+					"type": "function",
+					"name": "prefer_params",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"a": map[string]any{"type": "STRING"},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "typed nil ParametersJsonSchema is omitted",
+			req: &model.LLMRequest{
+				Config: &genai.GenerateContentConfig{
+					Tools: []*genai.Tool{{
+						FunctionDeclarations: []*genai.FunctionDeclaration{{
+							Name:                 "nil_schema",
+							ParametersJsonSchema: typedNilSchema,
+						}},
+					}},
+				},
+			},
+			includeParameters: true,
+			want: []any{
+				map[string]any{
+					"type": "function",
+					"name": "nil_schema",
+				},
+			},
+		},
+		{
+			name: "unserializable ParametersJsonSchema falls back to placeholder",
+			req: &model.LLMRequest{
+				Config: &genai.GenerateContentConfig{
+					Tools: []*genai.Tool{{
+						FunctionDeclarations: []*genai.FunctionDeclaration{{
+							Name:                 "bad_schema",
+							ParametersJsonSchema: map[string]any{"fn": func() {}},
+						}},
+					}},
+				},
+			},
+			includeParameters: true,
+			want: []any{
+				map[string]any{
+					"type":       "function",
+					"name":       "bad_schema",
+					"parameters": "<unserializable>",
+				},
+			},
+		},
+		{
+			name: "tooltype classification resolves function, extension, datastore, and fallback",
+			req: &model.LLMRequest{
+				Tools: map[string]any{
+					"fn_tool":   stubTool{tooltype.Function},
+					"ext_tool":  stubTool{tooltype.Extension},
+					"ds_tool":   stubTool{tooltype.Datastore},
+					"anon_tool": struct{}{},
+				},
+				Config: &genai.GenerateContentConfig{
+					Tools: []*genai.Tool{{
+						FunctionDeclarations: []*genai.FunctionDeclaration{
+							{Name: "fn_tool", Description: "Function"},
+							{Name: "ext_tool", Description: "Extension"},
+							{Name: "ds_tool", Description: "Datastore"},
+							{Name: "anon_tool", Description: "Fallback"},
+						},
+					}},
+				},
+			},
+			includeParameters: false,
+			want: []any{
+				map[string]any{"type": "function", "name": "fn_tool", "description": "Function"},
+				map[string]any{"type": "extension", "name": "ext_tool", "description": "Extension"},
+				map[string]any{"type": "datastore", "name": "ds_tool", "description": "Datastore"},
+				map[string]any{"type": "function", "name": "anon_tool", "description": "Fallback"},
+			},
+		},
+		{
+			name: "all provider built-in genai.Tool fields and mixed declarations",
+			req: &model.LLMRequest{
+				Config: &genai.GenerateContentConfig{
+					Tools: []*genai.Tool{
+						{
+							FunctionDeclarations:  []*genai.FunctionDeclaration{{Name: "fn"}},
+							Retrieval:             &genai.Retrieval{},
+							ComputerUse:           &genai.ComputerUse{},
+							FileSearch:            &genai.FileSearch{},
+							GoogleSearch:          &genai.GoogleSearch{},
+							GoogleMaps:            &genai.GoogleMaps{},
+							CodeExecution:         &genai.ToolCodeExecution{},
+							EnterpriseWebSearch:   &genai.EnterpriseWebSearch{},
+							GoogleSearchRetrieval: &genai.GoogleSearchRetrieval{},
+							ParallelAISearch:      &genai.ToolParallelAISearch{},
+							URLContext:            &genai.URLContext{},
+							MCPServers:            []*genai.MCPServer{{Name: "s"}},
+							ExaAISearch:           &genai.ToolExaAISearch{},
+						},
+					},
+				},
+			},
+			includeParameters: false,
+			want: []any{
+				map[string]any{"type": "function", "name": "fn"},
+				map[string]any{"type": "retrieval", "name": "retrieval"},
+				map[string]any{"type": "computer_use", "name": "computer_use"},
+				map[string]any{"type": "file_search", "name": "file_search"},
+				map[string]any{"type": "google_search", "name": "google_search"},
+				map[string]any{"type": "google_maps", "name": "google_maps"},
+				map[string]any{"type": "code_execution", "name": "code_execution"},
+				map[string]any{"type": "enterprise_web_search", "name": "enterprise_web_search"},
+				map[string]any{"type": "google_search_retrieval", "name": "google_search_retrieval"},
+				map[string]any{"type": "parallel_ai_search", "name": "parallel_ai_search"},
+				map[string]any{"type": "url_context", "name": "url_context"},
+				map[string]any{"type": "mcp_servers", "name": "mcp_servers"},
+				map[string]any{"type": "exa_ai_search", "name": "exa_ai_search"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defs := requestToolDefinitions(tc.req, tc.includeParameters)
+			if tc.want == nil {
+				if defs != nil {
+					t.Fatalf("requestToolDefinitions() = %#v, want nil", defs)
+				}
+				return
+			}
+			got := FromLogValue(defs.value())
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("requestToolDefinitions() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestToolDefinitionsOversizedDroppedOnSpanKeptOnEvent(t *testing.T) {
+	setEnvForTesting(t, map[string]string{
+		adkTelemetrySchemaVersionOptIn: "otel_semconv_1_44",
+		captureMessageContentEnvVar:    "SPAN_AND_EVENT",
+	})
+	bigDesc := strings.Repeat("x", cloudTraceAttributeValueLimit)
+	req := &model.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			Tools: []*genai.Tool{{
+				FunctionDeclarations: []*genai.FunctionDeclaration{{
+					Name:        "huge_tool",
+					Description: bigDesc,
+				}},
+			}},
+		},
+	}
+	defs := requestToolDefinitions(req, true)
+	content := []contentAttr{{genAIToolDefinitions, defs}}
+
+	spanAttrs := spanContentAttributes(content)
+	if len(spanAttrs) != 0 {
+		t.Errorf("oversized tool definitions stayed on span: got %d attrs, want 0", len(spanAttrs))
+	}
+
+	eventAttrs := eventContentAttributes(content)
+	if len(eventAttrs) != 1 || eventAttrs[0].Key != genAIToolDefinitions {
+		t.Fatalf("event attributes = %v, want %s", eventAttrs, genAIToolDefinitions)
+	}
+	gotSlice := FromLogValue(eventAttrs[0].Value).([]any)
+	if gotSlice[0].(map[string]any)["description"] != bigDesc {
+		t.Error("oversized tool definition description was not preserved on event")
+	}
 }
