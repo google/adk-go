@@ -211,7 +211,7 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 			if !l.config.showThoughts {
 				reply.startLine(answerLabel)
 			}
-			var streamedAnswer, streamedThought strings.Builder
+			answers, thoughts := make(replayBuffers), make(replayBuffers)
 			var finalOutput any
 			var collectedEvents []*session.Event
 			for event, err := range r.Run(ctx, userID, sess.ID(), userMsg, agent.RunConfig{
@@ -242,11 +242,15 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 					}
 
 					parts := event.Content.Parts
+					stream := replyStream{branch: event.Branch, author: event.Author}
+					if event.NodeInfo != nil {
+						stream.nodePath = event.NodeInfo.Path
+					}
 					var skipAnswer, skipThought int
 					if streamingMode == agent.StreamingModeSSE {
-						skipAnswer = replayedBytes(&streamedAnswer, parts, false, event.Partial)
+						skipAnswer = answers.replayedBytes(stream, parts, false, event.Partial)
 						if l.config.showThoughts {
-							skipThought = replayedBytes(&streamedThought, parts, true, event.Partial)
+							skipThought = thoughts.replayedBytes(stream, parts, true, event.Partial)
 						}
 					}
 					for _, p := range parts {
@@ -254,12 +258,12 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 							continue
 						}
 						if !p.Thought {
-							reply.printText(answerLabel, p.Text, &skipAnswer)
+							reply.printText(stream, answerLabel, p.Text, &skipAnswer)
 						} else if l.config.showThoughts {
-							reply.printText(thoughtLabel, p.Text, &skipThought)
+							reply.printText(stream, thoughtLabel, p.Text, &skipThought)
 						}
 					}
-					if !event.Partial && reply.line == thoughtLabel {
+					if !event.Partial && reply.line == thoughtLabel && reply.lineStream == stream {
 						reply.line = ""
 					}
 				}
@@ -293,6 +297,7 @@ const (
 
 type consoleReply struct {
 	line          string
+	lineStream    replyStream
 	printedAnswer bool
 }
 
@@ -303,22 +308,37 @@ func (r *consoleReply) startLine(label string) {
 	}
 }
 
-func (r *consoleReply) printText(label, text string, skip *int) {
+func (r *consoleReply) printText(stream replyStream, label, text string, skip *int) {
 	n := min(*skip, len(text))
 	*skip -= n
 	if n == len(text) {
 		return
 	}
 	r.startLine(label)
+	r.lineStream = stream
 	fmt.Print(text[n:])
 	if label == answerLabel {
 		r.printedAnswer = true
 	}
 }
 
+type replyStream struct {
+	branch, author, nodePath string
+}
+
+type replayBuffers map[replyStream]*strings.Builder
+
 // A final snapshot can regroup partials and append text. Match each kind's
 // raw prefix before printing so the part boundaries do not affect replay.
-func replayedBytes(streamed *strings.Builder, parts []*genai.Part, thought, partial bool) int {
+func (buffers replayBuffers) replayedBytes(stream replyStream, parts []*genai.Part, thought, partial bool) int {
+	streamed := buffers[stream]
+	if streamed == nil {
+		if !partial {
+			return 0
+		}
+		streamed = new(strings.Builder)
+		buffers[stream] = streamed
+	}
 	var final strings.Builder
 	dst := &final
 	if partial {
@@ -333,7 +353,7 @@ func replayedBytes(streamed *strings.Builder, parts []*genai.Part, thought, part
 		return 0
 	}
 	prefix := streamed.String()
-	streamed.Reset()
+	delete(buffers, stream)
 	if strings.HasPrefix(final.String(), prefix) {
 		return len(prefix)
 	}

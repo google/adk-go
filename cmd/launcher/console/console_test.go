@@ -142,6 +142,64 @@ func TestConsoleThoughtsAcrossToolCall(t *testing.T) {
 	}
 }
 
+func TestConsoleSSEInterleavedStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		siblingBranch string
+		siblingAuthor string
+		siblingNode   *session.NodeInfo
+		showThoughts  bool
+	}{
+		{name: "parallel branches", siblingBranch: "parallel.lookup", siblingAuthor: "root"},
+		{name: "different authors", siblingAuthor: "lookup", showThoughts: true},
+		{name: "workflow nodes", siblingAuthor: "root", siblingNode: &session.NodeInfo{Path: "workflow/lookup@1"}, showThoughts: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := agent.New(agent.Config{
+				Name: "root",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						streamed := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+							{Text: "Ready."}, {Text: "Think", Thought: true},
+						}}
+						partial := session.NewEvent(ctx, ctx.InvocationID())
+						partial.Partial, partial.Content = true, streamed
+						if !yield(partial, nil) {
+							return
+						}
+						call := session.NewEvent(ctx, ctx.InvocationID())
+						call.Branch, call.Author, call.NodeInfo = tc.siblingBranch, tc.siblingAuthor, tc.siblingNode
+						call.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+							{FunctionCall: &genai.FunctionCall{Name: "lookup", ID: "call"}},
+						}}
+						if !yield(call, nil) {
+							return
+						}
+						final := session.NewEvent(ctx, ctx.InvocationID())
+						final.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+							{Text: "Ready."}, {Text: "Thinking.", Thought: true},
+						}}
+						yield(final, nil)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"-streaming_mode", "sse"}
+			want := "Agent -> Ready."
+			if tc.showThoughts {
+				args = append(args, "-show-thoughts")
+				want += "\nThought: Thinking."
+			}
+			out := runConsole(t, &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}, "hi\n", args...)
+			if !strings.Contains(out, "\nUser -> \n"+want+"\nUser -> ") {
+				t.Error("console did not print the streamed reply exactly once across a sibling tool call")
+			}
+		})
+	}
+}
+
 func TestConsoleFinalExtendsThought(t *testing.T) {
 	a, err := agent.New(agent.Config{
 		Name: "test",
