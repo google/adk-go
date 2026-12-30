@@ -451,6 +451,33 @@ func TestDatabaseService_DeleteRemovesSessionEvents(t *testing.T) {
 	}
 }
 
+// AppendEvent locks the session row before it inserts the event, and Delete
+// has to take the session row before it deletes the session's events. The
+// opposite order deadlocks on MySQL InnoDB: Delete's range delete takes gap
+// locks on the events index while it waits for the session row that
+// AppendEvent holds, and AppendEvent's insert then waits on Delete's gap.
+func TestDatabaseService_Delete_LocksSessionRowBeforeEvents(t *testing.T) {
+	ctx := t.Context()
+	s := emptyService(t)
+	created, err := s.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "s1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := s.AppendEvent(ctx, created.Session, &session.Event{ID: "e1", Author: "user", Timestamp: time.Now()}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+
+	got := recordStateRowStatements(t, s, "sessions", "events")
+	if err := s.Delete(ctx, &session.DeleteRequest{AppName: "app", UserID: "user", SessionID: "s1"}); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	want := []string{"select sessions for update", "delete events", "delete sessions"}
+	if !slices.Equal(*got, want) {
+		t.Errorf("Delete statements:\n got %q\nwant %q", *got, want)
+	}
+}
+
 func TestNewSessionServiceFromDB(t *testing.T) {
 	t.Run("nil db returns error", func(t *testing.T) {
 		_, err := NewSessionServiceFromDB(nil)
@@ -1205,10 +1232,10 @@ func TestDatabaseService_Create_KeepsExistingSharedState(t *testing.T) {
 	}
 }
 
-// recordStateRowStatements records the inserts and selects s issues against
-// the given tables from now until the test ends, noting the ON CONFLICT and
-// FOR UPDATE clauses that make them safe to run concurrently. Updates are not
-// recorded.
+// recordStateRowStatements records the inserts, selects and deletes s issues
+// against the given tables from now until the test ends, noting the ON
+// CONFLICT and FOR UPDATE clauses that make them safe to run concurrently.
+// Updates are not recorded.
 func recordStateRowStatements(t *testing.T, s *databaseService, tables ...string) *[]string {
 	t.Helper()
 	var got []string
@@ -1240,6 +1267,10 @@ func recordStateRowStatements(t *testing.T, s *databaseService, tables ...string
 		t.Fatalf("register create callback: %v", err)
 	}
 	t.Cleanup(func() { _ = s.db.Callback().Create().Remove("test:record_create") })
+	if err := s.db.Callback().Delete().Before("gorm:delete").Register("test:record_delete", record("delete")); err != nil {
+		t.Fatalf("register delete callback: %v", err)
+	}
+	t.Cleanup(func() { _ = s.db.Callback().Delete().Remove("test:record_delete") })
 	return &got
 }
 

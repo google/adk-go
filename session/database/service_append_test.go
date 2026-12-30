@@ -144,10 +144,10 @@ func TestDatabaseService_AppendEvent_KeepsTempStateReadableInMemory(t *testing.T
 	}
 }
 
-// Appends to one session are serialized, so two of them cannot be inside
-// their transactions at the same time. The callback below holds the first
-// append inside its transaction, so an append that is not serialized would
-// reach the database while the first one is still there.
+// Appends through one handle are serialized by its appendGate, so two of them
+// cannot be inside their transactions at the same time. The callback below
+// holds the first append inside its transaction, so an append that is not
+// serialized would reach the database while the first one is still there.
 func TestDatabaseService_AppendEvent_SerializesAppendsToOneSession(t *testing.T) {
 	ctx := t.Context()
 	s := emptyService(t)
@@ -253,6 +253,139 @@ func TestDatabaseService_AppendEvent_SerializesAppendsToOneSession(t *testing.T)
 	}
 }
 
+// Appends through separate handles of one session have separate appendGates,
+// so sessionLocks is what serializes them. One commits, and the others still
+// carry the update time they were loaded with, so after it commits they fail
+// the stale check instead of racing the session row.
+func TestDatabaseService_AppendEvent_SerializesSeparateSessionHandles(t *testing.T) {
+	ctx := t.Context()
+	s := emptyService(t)
+	created, err := s.Create(ctx, &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "ses1",
+		State:     map[string]any{"k": 0},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	base := created.Session.LastUpdateTime()
+
+	const appends = 4
+	handles := make([]session.Session, appends)
+	for i := range appends {
+		resp, err := s.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "ses1"})
+		if err != nil {
+			t.Fatalf("Get %d: %v", i, err)
+		}
+		handles[i] = resp.Session
+	}
+
+	var inFlight, maxInFlight atomic.Int32
+	firstInside := make(chan struct{})
+	anotherInside := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var holdFirst atomic.Bool
+	record := func(tx *gorm.DB) {
+		if tx.Statement.Table != "sessions" {
+			return
+		}
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		updateMax(&maxInFlight, n)
+		if holdFirst.CompareAndSwap(false, true) {
+			close(firstInside)
+			<-release
+			return
+		}
+		select {
+		case anotherInside <- struct{}{}:
+		default:
+		}
+	}
+	if err := s.db.Callback().Query().Before("gorm:query").Register("test:count_separate_handle_session_query", record); err != nil {
+		t.Fatalf("register query callback: %v", err)
+	}
+	t.Cleanup(func() { _ = s.db.Callback().Query().Remove("test:count_separate_handle_session_query") })
+
+	key := sessionKey{appName: "app", userID: "user", sessionID: "ses1"}
+	errs := make([]error, appends)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		errs[0] = s.AppendEvent(ctx, handles[0], &session.Event{
+			ID:        "e0",
+			Author:    "user",
+			Timestamp: base.Add(time.Second),
+			Actions:   session.EventActions{StateDelta: map[string]any{"k0": 0}},
+		})
+	})
+	select {
+	case <-firstInside:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first append never reached the database")
+	}
+	for i := 1; i < appends; i++ {
+		wg.Go(func() {
+			errs[i] = s.AppendEvent(ctx, handles[i], &session.Event{
+				ID:        fmt.Sprintf("e%d", i),
+				Author:    "user",
+				Timestamp: base.Add(time.Second),
+				Actions:   session.EventActions{StateDelta: map[string]any{fmt.Sprintf("k%d", i): i}},
+			})
+		})
+	}
+
+	// Wait until every other append has queued on sessionLocks, so none of
+	// them is simply not scheduled yet.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		s.sessionLocks.mu.Lock()
+		refs := 0
+		if entry, ok := s.sessionLocks.locks[key]; ok {
+			refs = entry.refs
+		}
+		s.sessionLocks.mu.Unlock()
+		if refs == appends {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			wg.Wait()
+			t.Fatal("the separate-handle appends never queued on the session lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-anotherInside:
+		t.Error("a second append reached the database while the first was inside its transaction")
+	default:
+	}
+	close(release)
+	wg.Wait()
+
+	if errs[0] != nil {
+		t.Errorf("AppendEvent 0: %v", errs[0])
+	}
+	for i := 1; i < appends; i++ {
+		if errs[i] == nil {
+			t.Errorf("AppendEvent %d succeeded; want a stale-session error", i)
+		} else if !strings.Contains(errs[i].Error(), "stale session error") {
+			t.Errorf("AppendEvent %d error = %v; want a stale-session error", i, errs[i])
+		}
+	}
+	if got := maxInFlight.Load(); got != 1 {
+		t.Errorf("appends inside a transaction at the same time = %d; want 1", got)
+	}
+
+	resp, err := s.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "ses1"})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got := resp.Session.Events().Len(); got != 1 {
+		t.Errorf("stored events after the race = %d; want 1", got)
+	}
+}
+
 // AppendEvent takes the same row locks in the same order as Create:
 // app state, then user state, then the session row. Create writes app and
 // user before inserting the session, so taking the session row first here
@@ -312,7 +445,12 @@ func TestDatabaseService_AppendEvent_LocksStateRowsBeforeTheSessionRow(t *testin
 func TestDatabaseService_AppendEvent_SurvivesConcurrentDuplicateCreate(t *testing.T) {
 	ctx := t.Context()
 	s := emptyService(t)
-	created, err := s.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "ses1"})
+	created, err := s.Create(ctx, &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "ses1",
+		State:     map[string]any{"app:seed": 1, "user:seed": 2},
+	})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -336,15 +474,23 @@ func TestDatabaseService_AppendEvent_SurvivesConcurrentDuplicateCreate(t *testin
 	}()
 	go func() {
 		defer wg.Done()
-		_, createErr = s.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "ses1"})
+		_, createErr = s.Create(ctx, &session.CreateRequest{
+			AppName:   "app",
+			UserID:    "user",
+			SessionID: "ses1",
+			State:     map[string]any{"app:k": 1, "user:k": 2},
+		})
 	}()
 	wg.Wait()
 
 	if appendErr != nil {
 		t.Errorf("AppendEvent alongside a duplicate Create: %v", appendErr)
 	}
+	const primaryKeyViolation = "UNIQUE constraint failed: sessions.app_name, sessions.user_id, sessions.id"
 	if createErr == nil {
 		t.Error("the duplicate Create succeeded; want it to fail on the primary key")
+	} else if !strings.Contains(createErr.Error(), primaryKeyViolation) {
+		t.Errorf("duplicate Create error = %v; want the primary-key violation %q", createErr, primaryKeyViolation)
 	}
 
 	resp, err := s.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "ses1"})
@@ -451,6 +597,13 @@ func TestDatabaseService_AppendEvent_CanceledAppendLeavesTheQueue(t *testing.T) 
 	close(release)
 	if err := <-firstErr; err != nil {
 		t.Errorf("the holding append failed: %v", err)
+	}
+
+	s.sessionLocks.mu.Lock()
+	left := len(s.sessionLocks.locks)
+	s.sessionLocks.mu.Unlock()
+	if left != 0 {
+		t.Errorf("session lock entries after both appends finished = %d; want 0", left)
 	}
 
 	resp, err := s.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "ses1"})

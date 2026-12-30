@@ -150,7 +150,12 @@ func TestKeyedMutex_CanceledWaiterDoesNotWaitForTheHolder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lock: %v", err)
 	}
-	defer unlock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			unlock()
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -160,6 +165,26 @@ func TestKeyedMutex_CanceledWaiterDoesNotWaitForTheHolder(t *testing.T) {
 		_, err := k.lock(ctx, "a")
 		waiterDone <- err
 	}()
+
+	// Wait until the waiter is queued, so canceling exercises the ctx.Done()
+	// branch and its unref rather than the ctx.Err() check at the top of lock.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		k.mu.Lock()
+		entry, ok := k.locks["a"]
+		refs := 0
+		if ok {
+			refs = entry.refs
+		}
+		k.mu.Unlock()
+		if refs == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the waiter never queued on the lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	cancel()
 
@@ -175,6 +200,12 @@ func TestKeyedMutex_CanceledWaiterDoesNotWaitForTheHolder(t *testing.T) {
 	// Only the holder's reference is left, so the entry goes when it releases.
 	if got := len(k.locks); got != 1 {
 		t.Errorf("locks after the waiter canceled = %d; want 1", got)
+	}
+
+	unlock()
+	unlocked = true
+	if got := len(k.locks); got != 0 {
+		t.Errorf("locks after the holder released = %d; want 0", got)
 	}
 }
 
