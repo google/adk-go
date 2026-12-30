@@ -21,6 +21,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/go-cmp/cmp"
@@ -405,7 +406,7 @@ func TestPresentAsUserMessage(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			ictx := newTestInvocationContext(t, "test")
-			got := presentAsUserMessage(ictx, tc.input)
+			got := presentAsUserMessage(ictx, tc.input, true)
 			if diff := cmp.Diff(tc.want, got, ignoreFields...); diff != "" {
 				t.Errorf("presentAsUserMessage() wrong result (+got,-want):\ngot = %+v\nwant = %+v\ndiff = %v", got, tc.want, diff)
 			}
@@ -841,5 +842,208 @@ func TestNewMessage_UsesConfiguredUUIDProvider(t *testing.T) {
 		if msg.ID != resumeUUID {
 			t.Errorf("msg.ID = %q, want %q", msg.ID, resumeUUID)
 		}
+	})
+}
+
+func TestForeignMetadataOnlyEvents(t *testing.T) {
+	t.Parallel()
+
+	metadataOnlyCases := []struct {
+		name string
+		part *genai.Part
+	}{
+		{name: "empty part", part: &genai.Part{}},
+		{name: "thought signature only", part: &genai.Part{ThoughtSignature: []byte{1, 2}}},
+		{name: "part metadata only", part: &genai.Part{PartMetadata: map[string]any{"source": "test"}}},
+		{name: "video metadata only", part: &genai.Part{VideoMetadata: &genai.VideoMetadata{EndOffset: time.Second}}},
+		{name: "media resolution only", part: &genai.Part{MediaResolution: &genai.PartMediaResolution{Level: "MEDIA_RESOLUTION_HIGH"}}},
+		{name: "media processing only", part: &genai.Part{MediaProcessing: genai.MediaProcessingStatic}},
+		{name: "speech metadata only", part: &genai.Part{SpeechMetadata: &genai.SpeechMetadata{Speaker: "speaker", Style: "calm"}}},
+		{name: "thought only", part: &genai.Part{Text: "private reasoning", Thought: true}},
+	}
+
+	for _, tc := range metadataOnlyCases {
+		for _, mode := range []agent.StreamingMode{agent.StreamingModeNone, agent.StreamingModeSSE} {
+			t.Run(tc.name+"/"+string(mode), func(t *testing.T) {
+				t.Parallel()
+				client := &beforeRunClient{}
+				remote, err := NewA2A(A2AConfig{
+					Name:      "remote",
+					AgentCard: &a2a.AgentCard{},
+					ClientProvider: func(context.Context, *a2a.AgentCard) (A2AClient, error) {
+						return client, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ictx := newTestInvocationContextWithRunConfig(t, "remote", &agent.RunConfig{StreamingMode: mode},
+					newEventFromParts("user", genai.NewPartFromText("hi")),
+					newEventFromParts("remote", genai.NewPartFromText("ack")),
+					newEventFromParts("helper", tc.part),
+				)
+				for _, err := range remote.Run(ictx) {
+					if err != nil {
+						t.Fatalf("remote.Run() error = %v", err)
+					}
+				}
+				if client.calls != 0 {
+					t.Errorf("client.calls = %d, want 0 (parts=%v)", client.calls, client.lastMessage.Parts)
+				}
+			})
+		}
+	}
+
+	t.Run("mixed text and metadata-only parts", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []agent.StreamingMode{agent.StreamingModeNone, agent.StreamingModeSSE} {
+			t.Run(string(mode), func(t *testing.T) {
+				t.Parallel()
+				client := &beforeRunClient{}
+				remote, err := NewA2A(A2AConfig{
+					Name:      "remote",
+					AgentCard: &a2a.AgentCard{},
+					ClientProvider: func(context.Context, *a2a.AgentCard) (A2AClient, error) {
+						return client, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ictx := newTestInvocationContextWithRunConfig(t, "remote", &agent.RunConfig{StreamingMode: mode},
+					newEventFromParts("user", genai.NewPartFromText("hi")),
+					newEventFromParts("remote", genai.NewPartFromText("ack")),
+					newEventFromParts("helper",
+						&genai.Part{Text: "answer"},
+						&genai.Part{ThoughtSignature: []byte{1, 2}},
+						&genai.Part{PartMetadata: map[string]any{"source": "test"}},
+					),
+				)
+				for _, err := range remote.Run(ictx) {
+					if err != nil {
+						t.Fatalf("remote.Run() error = %v", err)
+					}
+				}
+				if client.calls != 1 {
+					t.Fatalf("client.calls = %d, want 1", client.calls)
+				}
+				want := a2a.ContentParts{
+					a2a.NewTextPart("For context:"),
+					a2a.NewTextPart("[helper] said: answer"),
+				}
+				if diff := cmp.Diff(want, client.lastMessage.Parts); diff != "" {
+					t.Errorf("sent parts mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	})
+
+	t.Run("content parts carrying metadata are preserved", func(t *testing.T) {
+		t.Parallel()
+		client := &beforeRunClient{}
+		remote, err := NewA2A(A2AConfig{
+			Name:      "remote",
+			AgentCard: &a2a.AgentCard{},
+			ClientProvider: func(context.Context, *a2a.AgentCard) (A2AClient, error) {
+				return client, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ictx := newTestInvocationContextWithRunConfig(t, "remote", &agent.RunConfig{StreamingMode: agent.StreamingModeNone},
+			newEventFromParts("user", genai.NewPartFromText("hi")),
+			newEventFromParts("remote", genai.NewPartFromText("ack")),
+			newEventFromParts("helper",
+				&genai.Part{Text: "signed text", ThoughtSignature: []byte{1, 2}},
+				&genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1, 2, 3}}, ThoughtSignature: []byte{4, 5}},
+			),
+		)
+		for _, err := range remote.Run(ictx) {
+			if err != nil {
+				t.Fatalf("remote.Run() error = %v", err)
+			}
+		}
+		if client.calls != 1 {
+			t.Fatalf("client.calls = %d, want 1", client.calls)
+		}
+		if len(client.lastMessage.Parts) != 3 {
+			t.Fatalf("len(parts) = %d, want 3 (header + text + inline data)", len(client.lastMessage.Parts))
+		}
+		if got := client.lastMessage.Parts[1].Text(); got != "[helper] said: signed text" {
+			t.Errorf("parts[1].Text() = %q, want %q", got, "[helper] said: signed text")
+		}
+	})
+
+	t.Run("custom converter still receives metadata-only parts", func(t *testing.T) {
+		t.Parallel()
+		client := &beforeRunClient{}
+		var sawMetadata bool
+		remote, err := NewA2A(A2AConfig{
+			Name:      "remote",
+			AgentCard: &a2a.AgentCard{},
+			ClientProvider: func(context.Context, *a2a.AgentCard) (A2AClient, error) {
+				return client, nil
+			},
+			GenAIPartConverter: func(_ context.Context, _ *session.Event, part *genai.Part) (*a2a.Part, error) {
+				if part.PartMetadata["source"] == "test" {
+					sawMetadata = true
+					return a2a.NewTextPart("custom-meta"), nil
+				}
+				return adka2a.ToA2APart(part, nil)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ictx := newTestInvocationContextWithRunConfig(t, "remote", &agent.RunConfig{StreamingMode: agent.StreamingModeNone},
+			newEventFromParts("user", genai.NewPartFromText("hi")),
+			newEventFromParts("remote", genai.NewPartFromText("ack")),
+			newEventFromParts("helper", &genai.Part{PartMetadata: map[string]any{"source": "test"}}),
+		)
+		for _, err := range remote.Run(ictx) {
+			if err != nil {
+				t.Fatalf("remote.Run() error = %v", err)
+			}
+		}
+		if !sawMetadata {
+			t.Error("custom GenAIPartConverter did not receive metadata-only part")
+		}
+		if client.calls != 1 {
+			t.Fatalf("client.calls = %d, want 1", client.calls)
+		}
+		want := a2a.ContentParts{
+			a2a.NewTextPart("For context:"),
+			a2a.NewTextPart("custom-meta"),
+		}
+		if diff := cmp.Diff(want, client.lastMessage.Parts); diff != "" {
+			t.Errorf("sent parts mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func newTestInvocationContextWithRunConfig(t *testing.T, agentName string, runCfg *agent.RunConfig, events ...*session.Event) agent.InvocationContext {
+	t.Helper()
+	store := session.InMemoryService()
+	resp, err := store.Create(t.Context(), &session.CreateRequest{
+		AppName: "test-app",
+		UserID:  "test-user",
+	})
+	if err != nil {
+		t.Fatalf("store.Create() error = %v", err)
+	}
+	for _, ev := range events {
+		if err := store.AppendEvent(t.Context(), resp.Session, ev); err != nil {
+			t.Fatalf("store.AppendEvent() error = %v", err)
+		}
+	}
+	a, err := agent.New(agent.Config{Name: agentName})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	return icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Session:   resp.Session,
+		Agent:     a,
+		RunConfig: runCfg,
 	})
 }
