@@ -29,5 +29,6 @@ const (
 	// ExperimentalTelemetryFeatures is a comma-separated list of named
 	// experimental telemetry features to enable.
 	ExperimentalTelemetryFeatures = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
-	TracingDisabled               = "ADK_TRACING_DISABLED"
+	// TracingDisabled accepts true or 1.
+	TracingDisabled = "ADK_TRACING_DISABLED"
 )

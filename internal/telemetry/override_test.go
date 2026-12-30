@@ -24,11 +24,11 @@ import (
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
-	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 )
 
 // A goroutine an earlier test left running can start spans, emit logs, record
@@ -64,17 +64,32 @@ func TestOverrideConcurrentWithUse(t *testing.T) {
 }
 
 func TestTracerProviderDisabledByEnvironment(t *testing.T) {
-	t.Setenv(telemetryenv.TracingDisabled, "true")
-	provider := sdktrace.NewTracerProvider()
-	OverrideTracerForTesting(t, provider)
-	if got := tracerProvider(); got == provider {
-		t.Fatal("tracerProvider() returned the configured provider while tracing was disabled")
+	for _, value := range []string{"true", "1"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("ADK_TRACING_DISABLED", value)
+			exporter := tracetest.NewInMemoryExporter()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+			OverrideTracerForTesting(t, provider)
+			application := provider.Tracer("application")
+			parentCtx, parent := application.Start(context.Background(), "application parent")
+			_, child := StartTrace(parentCtx, "library child")
+			child.End()
+			parent.End()
+			spans := exporter.GetSpans()
+			for _, span := range spans {
+				t.Logf("span name=%q parent=%s", span.Name, span.Parent.SpanID())
+			}
+			if len(spans) != 1 {
+				t.Fatalf("got %d spans, want application parent only", len(spans))
+			}
+			if spans[0].Name != "application parent" {
+				t.Fatalf("got span %q, want application parent", spans[0].Name)
+			}
+			if spans[0].Parent.SpanID().IsValid() {
+				t.Fatalf("application parent has parent %s, want no parent", spans[0].Parent.SpanID())
+			}
+		})
 	}
-	_, span := tracer().Start(context.Background(), "disabled")
-	if span.IsRecording() {
-		t.Fatal("disabled tracer created a recording span")
-	}
-	span.End()
 }
 
 // Each override is undone when its test ends, restoring the provider before
