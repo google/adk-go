@@ -30,7 +30,8 @@ import (
 // The provided filesystem is expected to have skills organized as immediate
 // subdirectories. A valid skill directory MUST contain a "SKILL.md" file
 // with valid YAML frontmatter, and the directory name must exactly match
-// the name defined in that frontmatter.
+// the name defined in that frontmatter. A skill directory may be a link to a
+// directory elsewhere; the name of the link is then the directory name.
 //
 // The returned Source's LoadInstructions method returns the SKILL.md body with
 // leading and trailing whitespace removed, while ParseBytes returns it
@@ -92,9 +93,9 @@ type fileSystemSource struct {
 }
 
 // ListFrontmatters scans the immediate subdirectories of the root filesystem.
-// It does not traverse recursively. Directories without a SKILL.md file are
-// ignored; an invalid skill fails the listing unless
-// FileSystemSourceConfig.OnListInvalidSkill returns nil.
+// It does not traverse recursively. A link to a directory counts as one.
+// Directories without a SKILL.md file are ignored; an invalid skill fails the
+// listing unless FileSystemSourceConfig.OnListInvalidSkill returns nil.
 func (f *fileSystemSource) ListFrontmatters(ctx context.Context) ([]*Frontmatter, error) {
 	var frontmatters []*Frontmatter
 
@@ -104,7 +105,11 @@ func (f *fileSystemSource) ListFrontmatters(ctx context.Context) ([]*Frontmatter
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		isDir, err := f.isDir(entry)
+		if err != nil {
+			return nil, err
+		}
+		if !isDir {
 			continue // Skills must be directories
 		}
 		frontmatter, _, closer, err := f.readSkill(entry.Name())
@@ -131,6 +136,22 @@ func (f *fileSystemSource) ListFrontmatters(ctx context.Context) ([]*Frontmatter
 		frontmatters = append(frontmatters, frontmatter)
 	}
 	return frontmatters, nil
+}
+
+// isDir reports whether entry, found in the root directory, is a directory or
+// a link to one. fs.ReadDir does not follow links, but the Load methods do.
+func (f *fileSystemSource) isDir(entry fs.DirEntry) (bool, error) {
+	// On Windows, a directory junction is fs.ModeIrregular.
+	if entry.Type()&(fs.ModeSymlink|fs.ModeIrregular) == 0 {
+		return entry.IsDir(), nil
+	}
+	info, err := fs.Stat(f.filesystem, entry.Name())
+	if errors.Is(err, fs.ErrPermission) {
+		return false, fmt.Errorf("stat %q: %w", entry.Name(), err)
+	}
+	// Any other error is ignored on purpose: the target may be gone, and a
+	// link loop or a link out of an os.Root has no error in io/fs to test for.
+	return err == nil && info.IsDir(), nil
 }
 
 // LoadFrontmatter opens and parses the SKILL.md file located at the root
