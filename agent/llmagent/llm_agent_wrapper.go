@@ -28,6 +28,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/internal/workflowinternal"
 	"google.golang.org/adk/v2/model"
@@ -507,6 +508,24 @@ func dispatchTaskFC(parentAgent agent.Agent, fc *genai.FunctionCall, ctx agent.C
 	return out, nil
 }
 
+// hasOpenInterrupt reports whether the task running in scope raised a
+// long-running call that nothing has answered yet.
+func hasOpenInterrupt(sess session.Session, scope string) bool {
+	open := map[string]struct{}{}
+	for ev := range sess.Events().All() {
+		if ev == nil || ev.IsolationScope != scope {
+			continue
+		}
+		for _, id := range ev.LongRunningToolIDs {
+			open[id] = struct{}{}
+		}
+		for _, fr := range utils.FunctionResponses(ev.Content) {
+			delete(open, fr.ID)
+		}
+	}
+	return len(open) > 0
+}
+
 // synthesizeTaskFREvent builds the synthesized FR event for a completed
 // task delegation.
 func synthesizeTaskFREvent(ctx context.Context, invocationID string, fc *genai.FunctionCall, output any) *session.Event {
@@ -613,8 +632,15 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 				// and renders the (single) interrupt prompt.
 				return false
 			}
-			yield(nil, err)
-			return false
+			if hasOpenInterrupt(ctx.Session(), fc.ID) {
+				yield(nil, err)
+				return false
+			}
+			// Answer the call with the error, as for a failed tool. Left
+			// unanswered, it would be dispatched again on every later turn
+			// before the coordinator's model is reached.
+			errText, _ := toolinternal.ModelErrorText(fc.Name, err)
+			out = map[string]any{"error": errText}
 		}
 		if out == nil {
 			// Task sub-agent drained its iterator without ever

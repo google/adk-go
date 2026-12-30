@@ -144,6 +144,32 @@ func TestFindActiveTaskIsolationScope(t *testing.T) {
 			},
 			want: scopeA,
 		},
+		{
+			// A failed task has no finish_task; its delegating call is
+			// answered with the error instead.
+			name: "scope_closed_by_answered_delegation",
+			events: []*session.Event{
+				modelEventWithFC(scopeA, "lookup", "fc-A"),
+				userEventWithFR("", "task_agent", scopeA, map[string]any{"error": "model down"}),
+			},
+			want: "",
+		},
+		{
+			name: "answer_to_another_call_keeps_scope_open",
+			events: []*session.Event{
+				modelEventWithFC(scopeA, "lookup", "fc-A"),
+				userEventWithFR("", "task_agent", scopeB, map[string]any{"error": "model down"}),
+			},
+			want: scopeA,
+		},
+		{
+			name: "scope_reopened_after_its_answer",
+			events: []*session.Event{
+				userEventWithFR("", "task_agent", scopeA, map[string]any{"error": "model down"}),
+				modelEventWithFC(scopeA, "lookup", "fc-A"),
+			},
+			want: scopeA,
+		},
 	}
 
 	for _, tc := range tests {
