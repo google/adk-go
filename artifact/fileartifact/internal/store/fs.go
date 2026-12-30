@@ -107,7 +107,7 @@ func (t fsTree) mkdirAll(ctx context.Context, rel string) (*os.Root, error) {
 	if err := root.MkdirAll(nativeRel, dirMode); err != nil {
 		if !errors.Is(err, fs.ErrExist) {
 			closeRoot(root)
-			return nil, wrapError("create directory", err)
+			return nil, wrapMkdirError("create directory", err)
 		}
 		if info, statErr := root.Lstat(nativeRel); !errors.Is(statErr, fs.ErrNotExist) && (statErr != nil || !info.IsDir()) {
 			closeRoot(root)
@@ -236,6 +236,18 @@ func closeRoot(dir *os.Root) {
 // [*fs.PathError] or [*os.LinkError].
 func wrapError(operation string, err error) error {
 	return fmt.Errorf("%s: %w", operation, stripPath(err))
+}
+
+// wrapMkdirError is [wrapError] for a failed directory creation. On macOS,
+// mkdirat returns EINVAL while a concurrent Delete is removing the parent
+// directory, so that error also matches fs.ErrNotExist, which claimVersion
+// retries.
+func wrapMkdirError(operation string, err error) error {
+	err = wrapError(operation, err)
+	if runtime.GOOS == "darwin" && errors.Is(err, syscall.EINVAL) {
+		return fmt.Errorf("%w: %w", err, fs.ErrNotExist)
+	}
+	return err
 }
 
 func formatFileURI(nativePath string) string {

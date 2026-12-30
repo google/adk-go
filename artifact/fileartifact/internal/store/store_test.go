@@ -1031,6 +1031,50 @@ func TestClaimVersionRetriesOnPruneRace(t *testing.T) {
 	}
 }
 
+// TestClaimVersionDuringPrune claims versions while another goroutine keeps
+// pruning the empty directories above them, so that creating a directory and
+// removing its parent overlap. Each claim must end in a reservation.
+func TestClaimVersionDuringPrune(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("removing an open directory handle is not supported on Windows")
+	}
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	loc, err := layout.ResolveLocation("app", "alice", "s1", "dir/file.txt")
+	if err != nil {
+		t.Fatalf("ResolveLocation() failed: %v", err)
+	}
+	segments := strings.Split(loc.VersionsPath(), "/")
+
+	done := make(chan struct{})
+	var pruner sync.WaitGroup
+	defer pruner.Wait()
+	defer close(done)
+	pruner.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				st.fs.pruneEmpty(context.Background(), "", segments)
+			}
+		}
+	})
+
+	for range 200 {
+		r, err := st.claimVersion(t.Context(), loc.VersionsPath())
+		if err != nil {
+			t.Fatalf("claimVersion() during a prune failed: %v", err)
+		}
+		if err := r.versionsDir.Remove(r.pendingDir); err != nil {
+			t.Errorf("Remove(%q) failed: %v", r.pendingDir, err)
+		}
+		closeRoot(r.versionsDir)
+	}
+}
+
 func TestSaveReturnsPermissionErrorWithoutRetrying(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("chmod 0500 does not block directory creation on Windows or as root")

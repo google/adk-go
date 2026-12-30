@@ -377,7 +377,7 @@ func reserveVersion(ctx context.Context, dir *os.Root) (int64, string, error) {
 		if err := dir.Mkdir(pending, dirMode); errors.Is(err, fs.ErrExist) {
 			continue // Reserved by another save, or left by one that died.
 		} else if err != nil {
-			return 0, "", wrapError("reserve artifact version", err)
+			return 0, "", wrapMkdirError("reserve artifact version", err)
 		}
 		// Another save may have published this number since listVersions.
 		_, err := dir.Lstat(name)
