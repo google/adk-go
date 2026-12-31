@@ -24,7 +24,9 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Bound recursion even for acyclic output. The path grows on each step.
@@ -41,15 +43,128 @@ type snakeVisit struct {
 	len int
 }
 
+var structInfoCache sync.Map // map[reflect.Type]*structInfo
+
+type structInfo struct {
+	fields []structField // kept fields in declaration order (0..NumField-1)
+	opaque bool          // isOpaque(t), computed for non-time.Time structs
+}
+
+type structField struct {
+	dotName   string // "." + name (from fieldName)
+	snakeName string // precomputed for ASCII names without override candidates; "" defers to convertName
+	tagErr    error  // pre-formatted "failed to parse tag (...): ..." when fieldName failed
+	index     int
+	anonymous bool
+	skipIfNil bool // unexported anonymous *T (T is struct); mirrors reflect.Indirect(fv).Kind() != reflect.Struct
+	omitEmpty bool // cleared statically for pointer and isOpaque field types
+}
+
+func (f *structField) key(path []string) string {
+	if f.snakeName == "" {
+		return convertName(strings.Join(path, ""), f.dotName[1:])
+	}
+	return f.snakeName
+}
+
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func hasPathOverride(dotName string) bool {
+	for k := range pathToName {
+		if strings.HasSuffix(k, dotName) {
+			return true
+		}
+	}
+	return false
+}
+
+func getStructInfo(t reflect.Type) *structInfo {
+	if cached, ok := structInfoCache.Load(t); ok {
+		return cached.(*structInfo)
+	}
+	info := buildStructInfo(t)
+	actual, _ := structInfoCache.LoadOrStore(t, info)
+	return actual.(*structInfo)
+}
+
+func buildStructInfo(t reflect.Type) *structInfo {
+	n := t.NumField()
+	info := &structInfo{
+		fields: make([]structField, 0, n),
+		opaque: isOpaque(t),
+	}
+	for i := range n {
+		fvt := t.Field(i)
+		skipIfNil := false
+		if !fvt.IsExported() {
+			if !fvt.Anonymous {
+				continue
+			}
+			ft := fvt.Type
+			if ft.Kind() == reflect.Pointer {
+				if ft.Elem().Kind() != reflect.Struct {
+					continue
+				}
+				skipIfNil = true
+			} else if ft.Kind() != reflect.Struct {
+				continue
+			}
+		}
+		tag := fvt.Tag.Get("json")
+		name, omitEmpty, _, skip, err := fieldName(fvt.Name, tag)
+		if err != nil {
+			info.fields = append(info.fields, structField{
+				index:     i,
+				skipIfNil: skipIfNil,
+				tagErr:    fmt.Errorf("failed to parse tag (%v): %w", tag, err),
+			})
+			continue
+		}
+		if skip {
+			continue
+		}
+		if omitEmpty && (fvt.Type.Kind() == reflect.Pointer || isOpaque(fvt.Type)) {
+			omitEmpty = false
+		}
+		dotName := "." + name
+		snakeName := ""
+		if !hasPathOverride(dotName) && isASCII(name) {
+			// hasPathOverride ruled out every pathToName key ending in dotName,
+			// so passing dotName cannot match an override.
+			snakeName = convertName(dotName, name)
+		}
+		info.fields = append(info.fields, structField{
+			dotName:   dotName,
+			snakeName: snakeName,
+			index:     i,
+			anonymous: fvt.Anonymous,
+			skipIfNil: skipIfNil,
+			omitEmpty: omitEmpty,
+		})
+	}
+	return info
+}
+
 // convertSnake converts JSON field names to snake case and preserves known
 // Agent Engine wire types such as Unix timestamps.
 func convertSnake(path string, o any) (any, error) {
-	return convertSnakeValue(path, reflect.ValueOf(o), 0, make(map[snakeVisit]struct{}))
+	// Start with a stack-backed slice so typical event depths avoid heap
+	// allocations; convertSnakeValue is synchronous and never retains path.
+	var buf [16]string
+	buf[0] = path
+	return convertSnakeValue(buf[:1], reflect.ValueOf(o), 0, make(map[snakeVisit]struct{}))
 }
 
 // Work with reflect.Values so unexported embedded structs can expose their
 // exported fields without calling Interface on the struct itself.
-func convertSnakeValue(path string, v reflect.Value, depth int, active map[snakeVisit]struct{}) (any, error) {
+func convertSnakeValue(path []string, v reflect.Value, depth int, active map[snakeVisit]struct{}) (any, error) {
 	if depth > maxSnakeDepth {
 		return nil, errSnakeDepth
 	}
@@ -94,31 +209,28 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 			t := v.Interface().(time.Time)
 			return float64(t.UnixMicro()) / 1e6, nil // returns a number of seconds "Unix-way"
 		}
-		if !hasWalkableFields(vt) {
+		info := getStructInfo(vt)
+		if info.opaque {
 			if val, ok, err := marshalOpaque(v); ok {
 				return val, err
 			}
 		}
 
 		m := make(map[string]any)
-		for i := range v.NumField() {
-			fv := v.Field(i)
-			fvt := vt.Field(i)
-			if !fvt.IsExported() && (!fvt.Anonymous || reflect.Indirect(fv).Kind() != reflect.Struct) {
-				// Unexported embedded structs can promote exported fields.
+		fieldPath := append(path, "") // one slot per struct visit, reused across fields
+		for i := range info.fields {
+			f := &info.fields[i]
+			fv := v.Field(f.index)
+			if f.skipIfNil && fv.IsNil() {
+				// A nil unexported embedding must not surface a cached tag error or consume depth.
 				continue
 			}
-			tag := fvt.Tag.Get("json")
-			name, omitEmpty, _, skip, err := fieldName(fvt.Name, tag)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse tag (%v): %w", tag, err)
+			if f.tagErr != nil {
+				return nil, f.tagErr
 			}
-			if skip {
-				continue
-			}
-			newPath := path + "." + name
-			if fvt.Anonymous {
-				embed, err := convertSnakeValue(newPath, fv, depth+1, active)
+			fieldPath[len(path)] = f.dotName
+			if f.anonymous {
+				embed, err := convertSnakeValue(fieldPath, fv, depth+1, active)
 				if err != nil {
 					return nil, fmt.Errorf("failed to convert embedded field: %w", err)
 				}
@@ -126,7 +238,7 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 					maps.Copy(m, fields)
 				} else if embed != nil {
 					// Scalar embeddings such as time.Time cannot be flattened.
-					m[convertName(newPath, name)] = embed
+					m[f.key(fieldPath)] = embed
 				}
 				continue
 			}
@@ -134,20 +246,21 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 			// Pass the field as is: it stays addressable when its parent is, so
 			// a marshaler with a pointer receiver (big.Int) is found at any
 			// depth, as encoding/json does.
-			val, err := convertSnakeValue(newPath, fv, depth+1, active)
+			val, err := convertSnakeValue(fieldPath, fv, depth+1, active)
 			if err != nil {
-				return nil, fmt.Errorf("failed to convert regular struct field with path: %v err: %w", newPath, err)
+				return nil, fmt.Errorf("failed to convert regular struct field with path: %v err: %w", strings.Join(fieldPath, ""), err)
 			}
 			// encoding/json never omits a struct for omitempty, and omits a
 			// pointer or interface only when nil, which already yields a nil
-			// val. So a marshaled netip.Addr{}, or a non-nil pointer to one,
-			// stays as "". An interface holding a nil map or slice keeps
-			// omitempty, so it is still omitted as before.
-			if k := fvt.Type.Kind(); k == reflect.Pointer || k == reflect.Interface && !holdsNilContainer(fv) || isOpaque(fvt.Type) {
+			// val. Pointer and opaque fields already have f.omitEmpty cleared;
+			// an interface holding a nil map or slice keeps omitempty, so it is
+			// still omitted as before.
+			omitEmpty := f.omitEmpty
+			if omitEmpty && fv.Kind() == reflect.Interface && !holdsNilContainer(fv) {
 				omitEmpty = false
 			}
 			if val != nil && (!omitEmpty || notEmpty(val)) {
-				m[convertName(newPath, name)] = val
+				m[f.key(fieldPath)] = val
 			}
 		}
 		return m, nil
@@ -168,10 +281,11 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 			return base64.StdEncoding.EncodeToString(v.Bytes()), nil
 		}
 		res := []any{}
+		elemPath := append(path, ".[]")
 		for i := range v.Len() {
-			elem, err := convertSnakeValue(path+".[]", v.Index(i), depth+1, active)
+			elem, err := convertSnakeValue(elemPath, v.Index(i), depth+1, active)
 			if err != nil {
-				return nil, fmt.Errorf("failed to convert slice element with path: %v err: %w", path+".[]", err)
+				return nil, fmt.Errorf("failed to convert slice element with path: %v err: %w", strings.Join(elemPath, ""), err)
 			}
 			res = append(res, elem)
 		}
@@ -181,14 +295,15 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 		return res, nil
 	case reflect.Map:
 		res := make(map[string]any)
+		elemPath := append(path, "->")
 		for _, k := range v.MapKeys() {
 			key, err := snakeMapKey(k)
 			if err != nil {
 				return nil, err
 			}
-			elem, err := convertSnakeValue(path+"->", v.MapIndex(k), depth+1, active)
+			elem, err := convertSnakeValue(elemPath, v.MapIndex(k), depth+1, active)
 			if err != nil {
-				return nil, fmt.Errorf("failed to convert map element with path: %v err: %w", path+"->", err)
+				return nil, fmt.Errorf("failed to convert map element with path: %v err: %w", strings.Join(elemPath, ""), err)
 			}
 			res[key] = elem
 		}
@@ -200,7 +315,7 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 		if v.IsNil() {
 			return nil, nil
 		}
-		return convertSnakeValue(path+"*", v.Elem(), depth+1, active)
+		return convertSnakeValue(append(path, "*"), v.Elem(), depth+1, active)
 	case reflect.Bool:
 		return v.Bool(), nil
 	case reflect.Float32, reflect.Float64:
