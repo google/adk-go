@@ -25,6 +25,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -338,6 +339,11 @@ type replayBuffers map[replyStream]*strings.Builder
 // A final snapshot can regroup partials and append text. Match each kind's
 // raw prefix before printing so the part boundaries do not affect replay.
 func (buffers replayBuffers) replayedBytes(stream replyStream, parts []*genai.Part, thought, partial bool) int {
+	// A complete event without text, such as a tool call or its result, repeats
+	// nothing and can land inside another stream, so it does not end one.
+	if !partial && !hasText(parts) {
+		return 0
+	}
 	streamed := buffers[stream]
 	if streamed == nil {
 		if !partial {
@@ -365,6 +371,12 @@ func (buffers replayBuffers) replayedBytes(stream replyStream, parts []*genai.Pa
 		return len(prefix)
 	}
 	return 0
+}
+
+func hasText(parts []*genai.Part) bool {
+	return slices.ContainsFunc(parts, func(p *genai.Part) bool {
+		return p != nil && p.Text != ""
+	})
 }
 
 // renderOutput formats a node's Output value for the console: strings
