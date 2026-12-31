@@ -21932,6 +21932,248 @@ func TestTraceManager_ClosedHandoffThenLateCallIsNotPrunedAsWaiting(t *testing.T
 	}
 }
 
+// endIdleRun runs id from its start to its end with no call open, so that its
+// completed entry has no late state.
+func endIdleRun(tm *traceManager, id identity) {
+	ctx := context.Background()
+	tm.invocationSpan(ctx, id, nil)
+	tm.endInvocation(ctx, id)
+}
+
+// endRunWithOpenTool runs id until a tool call starts and then ends the run,
+// which hands the call over to the late state: the run waits for late calls
+// (see waitsForLateCalls).
+func endRunWithOpenTool(tm *traceManager, id identity) {
+	ctx := context.Background()
+	tm.invocationSpan(ctx, id, nil)
+	tm.pushAgentSpan(ctx, id)
+	tm.pushToolSpan(ctx, id, toolKey(id, "call", "lookup"))
+	tm.endInvocation(ctx, id)
+}
+
+// endRunThenStartTool ends id with no call open and then starts a tool call in
+// it, as a callback after AfterRun does: the run has late state with an open
+// call, but does not wait for late calls, since AfterRun handed over none.
+func endRunThenStartTool(tm *traceManager, id identity) {
+	endIdleRun(tm, id)
+	tm.pushToolSpan(context.Background(), id, toolKey(id, "late", "lookup"))
+}
+
+// TestPruneWaitingLocked_SkipsCountWithinKeep verifies that pruneWaitingLocked
+// does not count the runs that wait for late calls when the count cannot
+// matter: while no more than keep completed runs have late state, which every
+// waiting run has, or while the capacity is not exceeded. The count reads
+// every completed run under tm.mu, at each run's end once the capacity is
+// reached. A nil entry in tm.completed, which the manager never stores, makes
+// the count panic, and so shows whether it ran.
+func TestPruneWaitingLocked_SkipsCountWithinKeep(t *testing.T) {
+	runInParallel(t)
+	const limit, keep = 64, 32
+	tests := []struct {
+		name string
+		// late and idle are the numbers of completed runs with late state, all
+		// of which wait for late calls, and without it. The nil entry is one
+		// entry more.
+		late, idle int
+	}{
+		{name: "over capacity, no run has late state", late: 0, idle: limit},
+		{name: "over capacity, keep runs have late state", late: keep, idle: limit - keep},
+		{name: "at capacity, more than keep runs have late state", late: keep + 1, idle: limit - keep - 2},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// The default capacity is above limit, so no run is pruned at its end.
+			tm := newTraceManager()
+			for i := range tc.late {
+				endRunWithOpenTool(tm, identity{invocationID: fmt.Sprintf("late-%d", i), agentName: "live"})
+			}
+			for i := range tc.idle {
+				endIdleRun(tm, identity{invocationID: fmt.Sprintf("idle-%d", i), agentName: "root"})
+			}
+			tm.mu.Lock()
+			defer tm.mu.Unlock()
+			if tm.lateCompleted != tc.late {
+				t.Fatalf("lateCompleted = %d after %d runs ended with an open call, want %d", tm.lateCompleted, tc.late, tc.late)
+			}
+			tm.completed["nil-entry"] = nil
+			before := len(tm.completed)
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				tm.pruneWaitingLocked(limit, keep)
+			}()
+			if recovered != nil {
+				t.Errorf("pruneWaitingLocked(%d, %d) with %d completed runs, %d of them with late state, counted the waiting runs (panic on the nil entry: %v), want no count", limit, keep, before, tc.late, recovered)
+			}
+			if got := len(tm.completed); got != before {
+				t.Errorf("pruneWaitingLocked(%d, %d) left %d completed runs of %d, want all", limit, keep, got, before)
+			}
+		})
+	}
+}
+
+// TestTraceManager_LateCompletedCountsRunsWithLateState verifies that
+// tm.lateCompleted is the number of completed runs that have late state after
+// each step that makes late state, finds it made already, or drops a
+// completed run. pruneWaitingLocked trusts it as an upper bound of the runs
+// that wait for late calls (see TestPruneWaitingLocked_SkipsCountWithinKeep).
+func TestTraceManager_LateCompletedCountsRunsWithLateState(t *testing.T) {
+	runInParallel(t)
+	ctx := context.Background()
+	const limit, keep = 64, 32
+	a := identity{invocationID: "a", agentName: "live"}
+	b := identity{invocationID: "b", agentName: "root"}
+	numbered := func(prefix string, i int) identity {
+		return identity{invocationID: fmt.Sprintf("%s-%d", prefix, i), agentName: "live"}
+	}
+	type step struct {
+		name string
+		do   func(tm *traceManager)
+		// want is the number of completed runs with late state after do.
+		want int
+	}
+	tests := []struct {
+		name  string
+		steps []step
+	}{
+		{
+			name: "AfterRun hands an open call over",
+			steps: []step{
+				{name: "run ends with an open call", do: func(tm *traceManager) { endRunWithOpenTool(tm, a) }, want: 1},
+				{name: "AfterRun runs again", do: func(tm *traceManager) { tm.endInvocation(ctx, a) }, want: 1},
+			},
+		},
+		{
+			name: "callback after AfterRun",
+			steps: []step{
+				{name: "run ends with no call open", do: func(tm *traceManager) { endIdleRun(tm, b) }, want: 0},
+				{name: "first callback after AfterRun", do: func(tm *traceManager) { tm.invocation(ctx, b) }, want: 1},
+				{name: "second callback after AfterRun", do: func(tm *traceManager) { tm.invocation(ctx, b) }, want: 1},
+				{name: "AfterRun runs again", do: func(tm *traceManager) { tm.endInvocation(ctx, b) }, want: 1},
+			},
+		},
+		{
+			name: "completed run starts again",
+			steps: []step{
+				{name: "one run ends with an open call, one with none", do: func(tm *traceManager) {
+					endRunWithOpenTool(tm, a)
+					endIdleRun(tm, b)
+				}, want: 1},
+				{name: "run without late state starts again", do: func(tm *traceManager) { tm.invocationSpan(ctx, b, nil) }, want: 1},
+				{name: "run with late state starts again", do: func(tm *traceManager) { tm.invocationSpan(ctx, a, nil) }, want: 0},
+			},
+		},
+		{
+			name: "capacity drops the least recently active run",
+			steps: []step{
+				{name: "run with late state and nothing open, then runs without up to capacity", do: func(tm *traceManager) {
+					endIdleRun(tm, b)
+					tm.invocation(ctx, b)
+					for i := range limit - 1 {
+						endIdleRun(tm, numbered("idle", i))
+					}
+				}, want: 1},
+				{name: "next run drops the run with late state", do: func(tm *traceManager) { endIdleRun(tm, numbered("next", 0)) }, want: 0},
+				{name: "next run drops a run without late state", do: func(tm *traceManager) { endIdleRun(tm, numbered("next", 1)) }, want: 0},
+			},
+		},
+		{
+			name: "capacity drops a run that waits for late calls",
+			steps: []step{
+				{name: "one waiting run more than are kept, then runs without late state up to capacity", do: func(tm *traceManager) {
+					for i := range keep + 1 {
+						endRunWithOpenTool(tm, numbered("waiting", i))
+					}
+					for i := range limit - keep - 1 {
+						endIdleRun(tm, numbered("idle", i))
+					}
+				}, want: keep + 1},
+				{name: "next run drops the least recently active waiting run", do: func(tm *traceManager) { endIdleRun(tm, numbered("next", 0)) }, want: keep},
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := newTraceManager()
+			tm.maxTracked = 1 // Completed runs are kept up to limit (see rememberCompletedAtLocked).
+			for _, s := range tc.steps {
+				s.do(tm)
+				tm.mu.Lock()
+				withLate := 0
+				for _, c := range tm.completed {
+					if c.late != nil {
+						withLate++
+					}
+				}
+				got, kept := tm.lateCompleted, len(tm.completed)
+				tm.mu.Unlock()
+				if got != s.want || withLate != s.want {
+					t.Fatalf("after %q: lateCompleted = %d, completed runs with late state = %d, want %d for both", s.name, got, withLate, s.want)
+				}
+				if kept > limit {
+					t.Fatalf("after %q: completed runs = %d, want at most %d", s.name, kept, limit)
+				}
+			}
+		})
+	}
+}
+
+// TestTraceManager_LateStateWithoutHandedOverCallIsNotCountedAsWaiting
+// verifies that tm.lateCompleted only decides whether pruneWaitingLocked counts
+// the runs that wait for late calls, and never stands in for that count: with
+// one completed run with late state more than are kept, of which one does not
+// wait, because a callback started its open call after AfterRun, no waiting
+// run is dropped at capacity, and the least recently active run without late
+// state goes instead.
+func TestTraceManager_LateStateWithoutHandedOverCallIsNotCountedAsWaiting(t *testing.T) {
+	runInParallel(t)
+	tm := newTraceManager()
+	tm.maxTracked = 1
+	limit := max(tm.maxTracked, 64)
+	keep := limit / 2
+	var waiting []identity
+	for i := range keep {
+		id := identity{invocationID: fmt.Sprintf("waiting-%d", i), agentName: "live"}
+		waiting = append(waiting, id)
+		endRunWithOpenTool(tm, id)
+	}
+	lateOnly := identity{invocationID: "late-only", agentName: "root"}
+	endRunThenStartTool(tm, lateOnly)
+	for i := range limit - keep - 1 {
+		endIdleRun(tm, identity{invocationID: fmt.Sprintf("idle-%d", i), agentName: "root"})
+	}
+	tm.mu.Lock()
+	lateBefore, waitingBefore := tm.lateCompleted, 0
+	for _, c := range tm.completed {
+		if c.waitsForLateCalls() {
+			waitingBefore++
+		}
+	}
+	tm.mu.Unlock()
+	if lateBefore != keep+1 || waitingBefore != keep {
+		t.Fatalf("at capacity: lateCompleted = %d, waiting runs = %d, want %d and %d", lateBefore, waitingBefore, keep+1, keep)
+	}
+
+	endIdleRun(tm, identity{invocationID: "over-capacity", agentName: "root"})
+
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if got := len(tm.completed); got != limit {
+		t.Errorf("completed runs = %d, want %d", got, limit)
+	}
+	for _, id := range waiting {
+		if tm.completed[id.invocationID] == nil {
+			t.Errorf("waiting run %q was dropped while only %d runs waited for late calls, want it kept up to %d", id.invocationID, keep, keep)
+		}
+	}
+	if tm.completed[lateOnly.invocationID] == nil {
+		t.Errorf("run %q with an open call that a callback started after AfterRun was dropped, want it kept", lateOnly.invocationID)
+	}
+	if tm.completed["idle-0"] != nil {
+		t.Error("least recently active run without late state was kept, want it dropped")
+	}
+}
+
 // newQueuedRowsPlugin returns a plugin with the callbacks that the production
 // plugin registers, whose trace manager is tm and whose rows wait in the queue
 // of a batch processor that never starts, until the returned function takes
@@ -23555,9 +23797,9 @@ func TestEndInvocation_PanicWhileMutexHeldUnlocksTraceManager(t *testing.T) {
 		tm.invocationSpan(ctx, id, nil)
 		started := tm.pushLLMSpan(ctx, id)
 
-		// Seed enough completed entries with a nil entry in tm.completionOrder so
-		// pruneWaitingLocked panics inside endInvocation's final tm.mu block
-		// after handover has completed.
+		// Seed enough completed entries with a nil entry at the front of
+		// tm.completionOrder so pruneCompletedLocked panics inside
+		// endInvocation's final tm.mu block after handover has completed.
 		tm.mu.Lock()
 		tm.maxTracked = 1
 		for i := range 64 {
@@ -23565,7 +23807,7 @@ func TestEndInvocation_PanicWhileMutexHeldUnlocksTraceManager(t *testing.T) {
 			tm.completed[cid] = &completedTrace{position: tm.completionOrder.PushBack(cid)}
 		}
 		tm.completed["stale-nil"] = nil
-		tm.completionOrder.PushBack("stale-nil")
+		tm.completionOrder.PushFront("stale-nil")
 		tm.mu.Unlock()
 
 		var recovered any
@@ -37012,6 +37254,55 @@ func BenchmarkEndInvocationDistinctPaths(b *testing.B) {
 				runs++
 			}
 			b.ReportMetric(float64(end.Nanoseconds())/float64(runs), "end-ns/op")
+		})
+	}
+}
+
+// BenchmarkEndInvocation_CompletedAtCapacity measures a run that starts and
+// ends while as many completed runs are kept as fit, so that its end prunes
+// one of them. late of the kept runs, the least recently active ones, have
+// late state with a call that a callback started after AfterRun and left
+// open, which keeps every pass from dropping them: with at most half of the
+// capacity, pruneWaitingLocked skips its count of the runs that wait for late
+// calls, and with one more it counts them at every end.
+func BenchmarkEndInvocation_CompletedAtCapacity(b *testing.B) {
+	const keep = maxTrackedInvocations / 2
+	for _, bc := range []struct {
+		name string
+		late int
+	}{
+		{name: "late=0", late: 0},
+		{name: "late=keep", late: keep},
+		{name: "late=keep+1", late: keep + 1},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			tm := newTraceManager()
+			runs := 0
+			next := func() identity {
+				runs++
+				return identity{invocationID: fmt.Sprintf("inv-%d", runs), agentName: "root"}
+			}
+			for range bc.late {
+				endRunThenStartTool(tm, next())
+			}
+			for len(tm.completed) < tm.maxTracked {
+				endIdleRun(tm, next())
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				endIdleRun(tm, next())
+			}
+			// The runs with late state must all be left, or the later ends
+			// measured another path than the first.
+			late := 0
+			for _, c := range tm.completed {
+				if c.late != nil {
+					late++
+				}
+			}
+			if kept := len(tm.completed); kept != tm.maxTracked || late != bc.late {
+				b.Fatalf("after the measured runs: completed runs = %d, with late state = %d, want %d and %d", kept, late, tm.maxTracked, bc.late)
+			}
 		})
 	}
 }
