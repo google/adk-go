@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,6 +82,204 @@ func TestNames(t *testing.T) {
 		if snake != tt.want {
 			t.Errorf("convertName(%q) = %q, want %q", tt.name, snake, tt.want)
 		}
+	}
+}
+
+// Lowercasing İ or K shortens the byte string. The byte-indexed converter
+// must never see those names when the walker does not emit their keys.
+func TestConvertSnakeDeferredNonASCIIKeys(t *testing.T) {
+	type İnner struct{ V int }
+	for _, tc := range []struct {
+		name  string
+		input any
+		want  map[string]any
+	}{
+		{
+			name: "omitted",
+			input: struct {
+				X string `json:"\u212aelvin,omitempty"`
+			}{},
+			want: map[string]any{},
+		},
+		{
+			name:  "flattened",
+			input: struct{ İnner }{İnner{V: 1}},
+			want:  map[string]any{"v": int64(1)},
+		},
+		{
+			name: "emitted",
+			input: struct {
+				X string `json:"café"`
+			}{X: "ok"},
+			// convertName formats each UTF-8 byte as its own code point.
+			want: map[string]any{"caf\u00c3\u00a9": "ok"},
+		},
+	} {
+		if got, err := convertSnake("", tc.input); err != nil || !cmp.Equal(got, tc.want) {
+			t.Errorf("convertSnake(%s) returned unexpected keys or values (error: %t)", tc.name, err != nil)
+		}
+	}
+}
+
+func TestConvertSnakePathOverrideWithCachedStruct(t *testing.T) {
+	// Different named types let each path warm the cache first.
+	type rootFirst struct{ LongRunningToolIDs []string }
+	type nestedFirst struct{ LongRunningToolIDs []string }
+	type LongRunningToolIDs string
+	type scalar struct{ LongRunningToolIDs }
+	root := map[string]any{"long_running_tool_ids": []any{}}
+	nested := map[string]any{"nested": map[string]any{"long_running_tool_i_ds": []any{}}}
+	for _, tc := range []struct {
+		input any
+		want  map[string]any
+	}{
+		{rootFirst{}, root},
+		{struct{ Nested rootFirst }{}, nested},
+		// Flattening drops the outer key, not the embedded path segment.
+		{struct{ nestedFirst }{}, map[string]any{"long_running_tool_i_ds": []any{}}},
+		{nestedFirst{}, root},
+		{scalar{}, map[string]any{"long_running_tool_ids": LongRunningToolIDs("")}},
+		{struct{ Nested scalar }{}, map[string]any{"nested": map[string]any{"long_running_tool_i_ds": LongRunningToolIDs("")}}},
+	} {
+		if got, err := convertSnake("", tc.input); err != nil || !cmp.Equal(got, tc.want) {
+			t.Errorf("convertSnake(%T) did not apply the path-specific key (error: %t)", tc.input, err != nil)
+		}
+	}
+}
+
+func TestConvertSnakeErrorPathsAndTagErrors(t *testing.T) {
+	type leaf struct{ Bad chan int }
+	type item struct{ Meta map[string]leaf }
+	input := struct{ Items []*item }{Items: []*item{{Meta: map[string]leaf{"key": {}}}}}
+	const nestedErr = "failed to convert regular struct field with path: .output.Items err: " +
+		"failed to convert slice element with path: .output.Items.[] err: " +
+		"failed to convert regular struct field with path: .output.Items.[]*.Meta err: " +
+		"failed to convert map element with path: .output.Items.[]*.Meta-> err: " +
+		"failed to convert regular struct field with path: .output.Items.[]*.Meta->.Bad err: unsupported type: chan"
+	const firstErr = "failed to convert regular struct field with path: .Bad err: unsupported type: chan"
+	// The snake-case parser treats the JSON case option as a second name.
+	type badInner struct{ X int }
+	type outer struct {
+		First     *int
+		*badInner `json:"a,case:ignore"`
+	}
+	const tagErr = "failed to parse tag (a,case:ignore): duplicate name"
+	for _, tc := range []struct {
+		name, path string
+		input      any
+		want       string
+	}{
+		{"output", ".output", input, nestedErr},
+		{"before_invalid_tag", "", struct {
+			Bad chan int
+			Dup string `json:"a,case:ignore"`
+		}{}, firstErr},
+		{"cold_tag_error", "", outer{badInner: &badInner{}}, tagErr},
+		{"warm_tag_error", "", outer{badInner: &badInner{}}, tagErr},
+	} {
+		if _, err := convertSnake(tc.path, tc.input); err == nil || err.Error() != tc.want {
+			t.Errorf("convertSnake(%s) returned an unexpected error path or cause (error: %t)", tc.name, err != nil)
+		}
+	}
+
+	// A cached tag error must not surface for a skipped nil embedding.
+	type hiddenIface any
+	type hiddenBox struct{ Visible string }
+	type hiddenInt int
+	for _, v := range []any{
+		outer{},
+		struct {
+			hiddenIface
+			*hiddenInt
+		}{hiddenBox{Visible: "x"}, new(hiddenInt)},
+	} {
+		if got, err := convertSnake("", v); err != nil || !cmp.Equal(got, map[string]any{}) {
+			t.Errorf("convertSnake(%T) did not skip the hidden embedding (error: %t)", v, err != nil)
+		}
+	}
+}
+
+func TestConvertSnakeDeclarationOrderShadowing(t *testing.T) {
+	// The embedding overwrites First, but is itself overwritten by Last.
+	type middle struct{ First, Last string }
+	input := struct {
+		First string
+		middle
+		Last    string
+		private middle
+		Ignored string `json:"-"`
+	}{
+		First:   "first",
+		middle:  middle{"middle", "middle"},
+		Last:    "last",
+		private: middle{"private", "private"},
+		Ignored: "ignored",
+	}
+	want := map[string]any{"first": "middle", "last": "last"}
+	if got, err := convertSnake("", input); err != nil || !cmp.Equal(got, want) {
+		t.Error("convertSnake did not preserve field visibility and declaration order")
+	}
+}
+
+func TestConvertSnakeConcurrent(t *testing.T) {
+	type details struct{ Index int }
+	type node struct {
+		details
+		Addr               netip.Addr
+		LongRunningToolIDs []string
+		Next               *node
+	}
+	shared := node{Addr: netip.MustParseAddr("192.0.2.1"), LongRunningToolIDs: []string{"id"}}
+	cyclic := shared
+	cyclic.Next = &cyclic
+	for _, round := range []string{"cold", "warm"} {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range 32 {
+			wg.Go(func() {
+				<-start
+				if i%4 == 0 {
+					if _, err := convertSnake("", &cyclic); !errors.Is(err, errSnakeCycle) {
+						t.Errorf("convertSnake(%s worker %d) did not report a cycle", round, i)
+					}
+					return
+				}
+				v := shared
+				if i%4 != 1 {
+					v.Index = i
+				}
+				path, key := "", "long_running_tool_ids"
+				if i%2 == 1 {
+					path, key = ".output", "long_running_tool_i_ds"
+				}
+				want := map[string]any{"index": int64(v.Index), "addr": shared.Addr.String(), key: []any{"id"}}
+				if got, err := convertSnake(path, v); err != nil || !cmp.Equal(got, want) {
+					t.Errorf("convertSnake(%s worker %d) returned unexpected fields (error: %t)", round, i, err != nil)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+	}
+}
+
+func TestConvertSnakeNoPerFieldPathAllocs(t *testing.T) {
+	// Both results fit in one map group. Adding fields should not allocate
+	// more paths, even when the next path segment outgrows the stack buffer.
+	type s4 struct{ A, B, C, D bool }
+	type s8 struct{ A, B, C, D, E, F, G, H bool }
+	allocs := func(input any) float64 {
+		// The root prefix plus 15 slice segments fill the 16-slot buffer.
+		for range 15 {
+			input = []any{input}
+		}
+		if _, err := convertSnake("", input); err != nil {
+			t.Fatal("convertSnake warm-up failed at path length 16")
+		}
+		return testing.AllocsPerRun(20, func() { _, _ = convertSnake("", input) })
+	}
+	if a4, a8 := allocs(s4{}), allocs(s8{}); a4 != a8 {
+		t.Errorf("convertSnake allocations for 4 vs 8 fields = %v vs %v, want equal", a4, a8)
 	}
 }
 
@@ -441,6 +641,27 @@ func TestConvertSnakeSharedReferences(t *testing.T) {
 	want := []any{value, []any{value, []any{value}}}
 	if got, err := convertSnake("", input); err != nil || !cmp.Equal(got, want) {
 		t.Fatal("conversion did not preserve shared references")
+	}
+}
+
+func TestConvertSnakeNilEmbeddingAtDepthLimit(t *testing.T) {
+	// Only the unexported nil pointer is skipped before the next depth check.
+	type inner struct{}
+	type Inner struct{}
+	for _, tc := range []struct {
+		input   any
+		wantErr error
+	}{
+		{struct{ *inner }{}, nil},
+		{struct{ *Inner }{}, errSnakeDepth},
+	} {
+		v := tc.input
+		for range 256 {
+			v = []any{v}
+		}
+		if _, err := convertSnake("", v); !errors.Is(err, tc.wantErr) {
+			t.Errorf("convertSnake(%T at depth 256) error type = %T, want %v", tc.input, err, tc.wantErr)
+		}
 	}
 }
 
