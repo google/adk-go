@@ -370,6 +370,23 @@ func TestGetStructuredModelResponse(t *testing.T) {
 		}
 	})
 
+	t.Run("WrappedAnswerReplacedByCallback", func(t *testing.T) {
+		event := &session.Event{LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{ID: "call-1", Name: "set_model_response", Response: map[string]any{"note": "redacted"}},
+		}}}}}
+		wrapping := newSetModelResponseTool(&genai.Schema{Type: genai.TypeString})
+		wrapping.answers.Store("call-1", true)
+		tools := map[string]tool.Tool{wrapping.Name(): wrapping}
+
+		got, err := retrieveStructuredModelResponse(event, tools)
+		if err != nil {
+			t.Fatalf("retrieveStructuredModelResponse() error = %v", err)
+		}
+		if want := `{"note":"redacted"}`; got != want {
+			t.Errorf("retrieveStructuredModelResponse() = %s, want %s", got, want)
+		}
+	})
+
 	t.Run("NoResponseWhenNameMismatch", func(t *testing.T) {
 		event := &session.Event{
 			LLMResponse: model.LLMResponse{
