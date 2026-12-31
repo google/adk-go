@@ -16,8 +16,12 @@ package method
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +32,8 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/server/agentengine/internal/helper"
+	"google.golang.org/adk/v2/server/agentengine/internal/models"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -273,6 +279,165 @@ func TestAgentEngineActuallyRunsCompaction(t *testing.T) {
 			}
 			if got := summarizer.count(); got == 0 {
 				t.Error("the summarizer was never called, so this surface accepts a compaction config and does nothing with it")
+			}
+		})
+	}
+}
+
+func legacyDecodeStreamQueryRequest(payload []byte) (models.StreamQueryRequest, error) {
+	var req models.StreamQueryRequest
+	err := json.Unmarshal(payload, &req)
+	if err == nil {
+		return req, nil
+	}
+	var reqText models.StreamQueryTextRequest
+	errText := json.Unmarshal(payload, &reqText)
+	if errText != nil {
+		return req, fmt.Errorf("%w: json.Unmarshal() failed both for models.StreamQueryRequest (%w) and models.StreamQueryTextRequest (%w)", helper.ErrInvalidRequest, err, errText)
+	}
+	return models.StreamQueryRequest{
+		ClassMethod: reqText.ClassMethod,
+		Input: models.StreamQueryInput{
+			UserID:    reqText.Input.UserID,
+			SessionID: reqText.Input.SessionID,
+			Message:   *genai.NewContentFromText(reqText.Input.Message, genai.RoleUser),
+		},
+	}, nil
+}
+
+func TestDecodeStreamQueryRequest(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+	}{
+		{name: "missing message", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s"}}`},
+		{name: "null message", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":null}}`},
+		{name: "empty string message", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":""}}`},
+		{name: "non-empty string message", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":"hello"}}`},
+		{name: "object message", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":{"role":"user","parts":[{"text":"hello"}]}}}`},
+		{name: "duplicate message string then object", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":"first","message":{"role":"user","parts":[{"text":"second"}]}}}`},
+		{name: "duplicate message object then string", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":{"role":"user","parts":[{"text":"first"}]},"message":"second"}}`},
+		{name: "duplicate message string then empty", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":"first","message":""}}`},
+		{name: "duplicate input objects merged", data: `{"class_method":"async_stream_query","input":{"user_id":"u"},"input":{"session_id":"s","message":"merged"}}`},
+		{name: "nested-only message with missing real message", data: `{"class_method":"async_stream_query","meta":{"message":"nested"},"input":{"user_id":"u","session_id":"s"}}`},
+		{name: "case-folded message key", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","MESSAGE":"upper"}}`},
+		{name: "escaped message key", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","\u006dessage":"escaped"}}`},
+		{name: "double failure numeric message", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":123}}`},
+		{name: "double failure array message", data: `{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":[]}}`},
+		{name: "double failure malformed JSON", data: `{"class_method":"async_stream_query","input":{"user_id":"u","message":`},
+	}
+
+	type multiUnwrapper interface {
+		Unwrap() []error
+	}
+
+	for _, tt := range tests {
+		for _, textFirst := range []bool{true, false} {
+			name := fmt.Sprintf("%s/textFirst=%t", tt.name, textFirst)
+			t.Run(name, func(t *testing.T) {
+				payload := []byte(tt.data)
+				want, wantErr := legacyDecodeStreamQueryRequest(payload)
+				got, gotErr := decodeStreamQueryRequest(payload, textFirst)
+
+				if (gotErr == nil) != (wantErr == nil) {
+					t.Fatalf("case %s (len=%d): err = %v, want %v", name, len(payload), gotErr, wantErr)
+				}
+				if wantErr == nil {
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("case %s (len=%d): result mismatch against legacy decode", name, len(payload))
+					}
+					return
+				}
+
+				if gotErr.Error() != wantErr.Error() {
+					t.Errorf("case %s (len=%d): err = %q, want %q", name, len(payload), gotErr.Error(), wantErr.Error())
+				}
+				if !errors.Is(gotErr, helper.ErrInvalidRequest) {
+					t.Errorf("case %s (len=%d): errors.Is(ErrInvalidRequest) = false", name, len(payload))
+				}
+
+				var gotUW, wantUW multiUnwrapper
+				if !errors.As(gotErr, &gotUW) || !errors.As(wantErr, &wantUW) {
+					t.Fatalf("case %s (len=%d): expected multi-error unwrap", name, len(payload))
+				}
+				gotWrapped := gotUW.Unwrap()
+				wantWrapped := wantUW.Unwrap()
+				if len(gotWrapped) != len(wantWrapped) {
+					t.Fatalf("case %s (len=%d): unwrap len = %d, want %d", name, len(payload), len(gotWrapped), len(wantWrapped))
+				}
+				for i := range wantWrapped {
+					if reflect.TypeOf(gotWrapped[i]) != reflect.TypeOf(wantWrapped[i]) || gotWrapped[i].Error() != wantWrapped[i].Error() {
+						t.Errorf("case %s (len=%d): wrapped[%d] = %T(%q), want %T(%q)", name, len(payload), i, gotWrapped[i], gotWrapped[i].Error(), wantWrapped[i], wantWrapped[i].Error())
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMessageStartsWithQuote(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want bool
+	}{
+		{name: "compact quoted", data: `{"input":{"message":"hi"}}`, want: true},
+		{name: "spaced quoted", data: `{"input":{"message" : "hi"}}`, want: true},
+		{name: "object", data: `{"input":{"message":{"role":"user"}}}`, want: false},
+		{name: "null", data: `{"input":{"message":null}}`, want: false},
+		{name: "missing", data: `{"input":{"user_id":"u"}}`, want: false},
+		{name: "truncated", data: `{"input":{"message":`, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := messageStartsWithQuote([]byte(tt.data)); got != tt.want {
+				t.Errorf("messageStartsWithQuote(len=%d) = %t, want %t", len(tt.data), got, tt.want)
+			}
+		})
+	}
+}
+
+var benchStreamQuerySink models.StreamQueryRequest
+
+func BenchmarkDecodeStreamQueryRequest(b *testing.B) {
+	text1K := strings.Repeat("a", 1<<10)
+	text256K := strings.Repeat("a", 256<<10)
+	inline256K := base64.StdEncoding.EncodeToString(make([]byte, 192<<10))
+
+	var partsBuf strings.Builder
+	partsBuf.WriteString(`{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":{"role":"user","parts":[`)
+	for i := range 1000 {
+		if i > 0 {
+			partsBuf.WriteByte(',')
+		}
+		fmt.Fprintf(&partsBuf, `{"text":"part %d"}`, i)
+	}
+	partsBuf.WriteString(`]}}}`)
+
+	payloads := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "text_1KiB", payload: []byte(`{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":"` + text1K + `"}}`)},
+		{name: "text_256KiB", payload: []byte(`{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":"` + text256K + `"}}`)},
+		{name: "struct_1KiB", payload: []byte(`{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":{"role":"user","parts":[{"text":"` + text1K + `"}]}}}`)},
+		{name: "struct_256KiB", payload: []byte(`{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":{"role":"user","parts":[{"text":"` + text256K + `"}]}}}`)},
+		{name: "inline_256KiB", payload: []byte(`{"class_method":"async_stream_query","input":{"user_id":"u","session_id":"s","message":{"role":"user","parts":[{"inlineData":{"mimeType":"application/octet-stream","data":"` + inline256K + `"}}]}}}`)},
+		{name: "parts_1000", payload: []byte(partsBuf.String())},
+	}
+
+	for _, tc := range payloads {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.payload)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				req, err := decodeStreamQueryRequest(tc.payload, messageStartsWithQuote(tc.payload))
+				if err != nil {
+					b.Fatalf("decodeStreamQueryRequest(%s, len=%d) error = %v", tc.name, len(tc.payload), err)
+				}
+				benchStreamQuerySink = req
 			}
 		})
 	}
