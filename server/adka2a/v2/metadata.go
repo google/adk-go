@@ -232,7 +232,7 @@ func TransferToAgentFromMeta(meta map[string]any) (agentName string, ok bool) {
 	return agentName, ok
 }
 
-func addMeta(result map[string]any, key string, data any) error {
+func addMeta[T any](result map[string]any, key string, data *T) error {
 	if data == nil {
 		return nil
 	}

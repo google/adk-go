@@ -288,3 +288,44 @@ func TestMetadataStripsInternalKeys(t *testing.T) {
 		})
 	}
 }
+
+// TestAddMeta_TypedNilSkipsConversion pins the nil check in addMeta. A nil
+// pointer yields the same metadata whether or not the check holds, so the
+// allocations of the skipped conversion are the only observable difference.
+// The test stays serial because testing.AllocsPerRun panics while parallel
+// tests are running.
+func TestAddMeta_TypedNilSkipsConversion(t *testing.T) {
+	result := map[string]any{}
+	var citation *genai.CitationMetadata
+	var err error
+	allocs := testing.AllocsPerRun(100, func() {
+		err = addMeta(result, metadataCitationKey, citation)
+	})
+	if err != nil {
+		t.Fatalf("addMeta() error = %v, want nil", err)
+	}
+	if allocs != 0 {
+		t.Errorf("addMeta() on a nil pointer allocated %v times, want 0", allocs)
+	}
+}
+
+func BenchmarkToEventMeta_NilMetadata(b *testing.B) {
+	invMeta := invocationMeta{
+		eventMeta: map[string]any{
+			ToA2AMetaKey("app_name"):   "app",
+			ToA2AMetaKey("user_id"):    "user",
+			ToA2AMetaKey("session_id"): "session",
+		},
+	}
+	event := &session.Event{
+		InvocationID: "inv-1",
+		Author:       "agent",
+		Branch:       "main",
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := toEventMeta(invMeta, event); err != nil {
+			b.Fatalf("toEventMeta() error = %v", err)
+		}
+	}
+}
