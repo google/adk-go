@@ -330,11 +330,12 @@ func addCallIDs(ids map[string]struct{}, event *session.Event) {
 	}
 }
 
-// dropOrphanedFunctionResponses removes function responses that no earlier
-// call in events, or in callsBefore, answers. Only calls the agent sees count:
-// a response to a call on another branch or in another isolation scope has
-// nothing to pair with in the request, so it is dropped wherever it sits, as
-// in adk-python's drop_orphaned_function_responses.
+// dropOrphanedFunctionResponses removes function responses that answer no call
+// in events or in callsBefore. Only calls the agent sees count: a response to a
+// call on another branch or in another isolation scope has nothing to pair with
+// in the request, so it is dropped wherever it sits. Unlike adk-python's
+// drop_orphaned_function_responses, a response recorded before its call is
+// kept, since the history rearrangement moves it after the call.
 //
 // It also identifies surviving events whose orphaned responses were removed,
 // so later rearrangement preserves their remaining content.
@@ -342,6 +343,9 @@ func dropOrphanedFunctionResponses(events []*session.Event, callsBefore map[stri
 	callIDs := maps.Clone(callsBefore)
 	if callIDs == nil {
 		callIDs = make(map[string]struct{})
+	}
+	for _, event := range events {
+		addCallIDs(callIDs, event)
 	}
 
 	isOrphan := func(part *genai.Part) bool {
@@ -363,7 +367,6 @@ func dropOrphanedFunctionResponses(events []*session.Event, callsBefore map[stri
 		}
 
 		if !slices.ContainsFunc(content.Parts, isOrphan) {
-			addCallIDs(callIDs, event)
 			result = append(result, event)
 			continue
 		}
@@ -383,7 +386,6 @@ func dropOrphanedFunctionResponses(events []*session.Event, callsBefore map[stri
 			parts = append(parts, part)
 		}
 		cloned.LLMResponse.Content.Parts = parts
-		addCallIDs(callIDs, cloned)
 		if len(cloned.LLMResponse.Content.Parts) > 0 {
 			result = append(result, cloned)
 			orphanRemnants[cloned] = true

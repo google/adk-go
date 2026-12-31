@@ -56,7 +56,7 @@ func TestDropOrphanedFunctionResponses_LogAndClone(t *testing.T) {
 	}
 }
 
-func TestDropOrphanedFunctionResponses_PairsWithEarlierCalls(t *testing.T) {
+func TestDropOrphanedFunctionResponses_PairsWithVisibleCalls(t *testing.T) {
 	event := func(parts ...*genai.Part) *session.Event {
 		return &session.Event{LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: parts}}}
 	}
@@ -76,7 +76,7 @@ func TestDropOrphanedFunctionResponses_PairsWithEarlierCalls(t *testing.T) {
 		{
 			name:   "call after the response",
 			events: []*session.Event{event(response("a")), event(call("a"))},
-			want:   []*session.Event{event(call("a"))},
+			want:   []*session.Event{event(response("a")), event(call("a"))},
 		},
 		{
 			name:        "call before the events",
