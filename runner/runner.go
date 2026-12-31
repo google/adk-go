@@ -1028,31 +1028,30 @@ func (s *runnerLiveSession) Send(req agent.LiveRequest) error {
 	if len(utils.FunctionCalls(req.Content)) > 0 {
 		return errUserFunctionCall
 	}
-	err := s.sess.Send(req)
-	if err != nil {
+	// Skip function responses - they are handled separately.
+	hasUserContent := req.Content != nil && len(req.Content.Parts) > 0 &&
+		!slices.ContainsFunc(req.Content.Parts, func(p *genai.Part) bool {
+			return p.FunctionResponse != nil
+		})
+	if hasUserContent && req.Content.Role != genai.RoleUser {
+		// Normalize any non-user role so the live backend and session history
+		// match Runner.Run; adk-python only fills an empty role in
+		// _live_llm_flow.py.
+		req.Content = asUserContent(req.Content)
+	}
+	if err := s.sess.Send(req); err != nil {
 		return err
 	}
 
 	// Save user text content to session history
-	if req.Content != nil && len(req.Content.Parts) > 0 {
-		// Skip function responses - they are handled separately
-		isFunctionResponse := false
-		for _, part := range req.Content.Parts {
-			if part.FunctionResponse != nil {
-				isFunctionResponse = true
-				break
-			}
+	if hasUserContent {
+		event := session.NewEvent(s.iCtx, s.iCtx.InvocationID())
+		event.Author = "user"
+		event.LLMResponse = model.LLMResponse{
+			Content: req.Content,
 		}
-
-		if !isFunctionResponse {
-			event := session.NewEvent(s.iCtx, s.iCtx.InvocationID())
-			event.Author = "user"
-			event.LLMResponse = model.LLMResponse{
-				Content: req.Content,
-			}
-			if err := s.r.sessionService.AppendEvent(s.iCtx, s.storedSession, event); err != nil {
-				return fmt.Errorf("failed to add user event to session: %w", err)
-			}
+		if err := s.r.sessionService.AppendEvent(s.iCtx, s.storedSession, event); err != nil {
+			return fmt.Errorf("failed to add user event to session: %w", err)
 		}
 	}
 

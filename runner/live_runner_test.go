@@ -29,6 +29,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
@@ -1342,4 +1343,92 @@ func TestRunner_RunLive_ClonesLiveRunConfigBeforeReturning(t *testing.T) {
 	if observedModality != genai.ModalityAudio {
 		t.Errorf("observed ResponseModalities[0] = %q, want %q", observedModality, genai.ModalityAudio)
 	}
+}
+
+func TestRunner_RunLive_SendNormalizesUserRole(t *testing.T) {
+	const appName, userID, sessionID = "testApp", "testUser", "testSessionNormalizeRole"
+	sendLive := func(t *testing.T, req agent.LiveRequest) (*Runner, agent.LiveRequest, *recordingModel, session.Service) {
+		t.Helper()
+		svc, agentSess, m := session.InMemoryService(), &recordingLiveSession{}, &recordingModel{}
+		r, err := New(Config{
+			AppName: appName, AutoCreateSession: true, SessionService: svc,
+			Agent: &mockLiveAgent{
+				Agent: must(llmagent.New(llmagent.Config{Name: "test_agent", Model: m})),
+				runLiveFn: func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+					return agentSess, func(func(*session.Event, error) bool) {}, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess, _, err := r.RunLive(t.Context(), userID, sessionID, agent.LiveRunConfig{})
+		if err != nil {
+			t.Fatalf("RunLive() error = %v", err)
+		}
+		if err := sess.Send(req); err != nil {
+			t.Fatalf("Send() error = %v", err)
+		}
+		if len(agentSess.requests) != 1 || (req.Content != nil && agentSess.requests[0].Content == nil) {
+			t.Fatalf("forwarded requests = %d, want 1", len(agentSess.requests))
+		}
+		return r, agentSess.requests[0], m, svc
+	}
+	for _, tc := range []struct{ name, role string }{{"empty role", ""}, {"model role", genai.RoleModel}} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := &genai.Content{Role: tc.role, Parts: []*genai.Part{{Text: "hello from live"}}}
+			r, forwarded, m, svc := sendLive(t, agent.LiveRequest{Content: raw})
+			if raw.Role != tc.role {
+				t.Errorf("caller Content.Role = %q, want unchanged %q", raw.Role, tc.role)
+			}
+			if forwarded.Content.Role != genai.RoleUser {
+				t.Errorf("forwarded Content.Role = %q, want %q", forwarded.Content.Role, genai.RoleUser)
+			}
+			events := getRunLiveTestEvents(t, svc, sessionID)
+			if events.Len() != 1 || events.At(0).Content == nil {
+				t.Fatalf("saved events = %d, want 1 with Content", events.Len())
+			}
+			if ev := events.At(0); ev.Author != "user" || ev.Content.Role != genai.RoleUser {
+				t.Errorf("saved event = {Author: %q, Role: %q}, want {Author: %q, Role: %q}", ev.Author, ev.Content.Role, "user", genai.RoleUser)
+			}
+			for _, err := range r.Run(t.Context(), userID, sessionID, genai.NewContentFromText("follow up", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatalf("follow-up Run() error = %v", err)
+				}
+			}
+			if len(m.reqs) != 1 {
+				t.Fatalf("follow-up model requests = %d, want 1", len(m.reqs))
+			}
+			var roles []string
+			for _, c := range m.reqs[0].Contents {
+				for _, p := range c.Parts {
+					if p.Text == "hello from live" {
+						roles = append(roles, c.Role)
+					}
+				}
+			}
+			if !slices.Equal(roles, []string{genai.RoleUser}) {
+				t.Errorf("follow-up model saw live message with roles %q, want [%q]", roles, genai.RoleUser)
+			}
+		})
+	}
+	t.Run("function response role preserved", func(t *testing.T) {
+		raw := &genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: "lookup"}}}}
+		_, forwarded, _, svc := sendLive(t, agent.LiveRequest{Content: raw})
+		if forwarded.Content.Role != "" {
+			t.Errorf("forwarded function response Role = %q, want empty", forwarded.Content.Role)
+		}
+		if n := getRunLiveTestEvents(t, svc, sessionID).Len(); n != 0 {
+			t.Errorf("saved events = %d, want 0", n)
+		}
+	})
+	t.Run("nil content realtime input", func(t *testing.T) {
+		_, forwarded, _, svc := sendLive(t, agent.LiveRequest{RealtimeInput: &genai.Blob{MIMEType: "audio/pcm", Data: []byte{1}}})
+		if forwarded.Content != nil || forwarded.RealtimeInput == nil {
+			t.Errorf("forwarded request Content != nil or RealtimeInput == nil")
+		}
+		if n := getRunLiveTestEvents(t, svc, sessionID).Len(); n != 0 {
+			t.Errorf("saved events = %d, want 0", n)
+		}
+	})
 }
