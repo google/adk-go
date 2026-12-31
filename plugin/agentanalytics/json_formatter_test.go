@@ -4823,13 +4823,14 @@ func TestTruncateString(t *testing.T) {
 		{"empty at zero limit", "", 0, "", false},
 		{"non-empty at zero limit", "abc", 0, truncationSuffix, true},
 		{"over in bytes but under in runes", "é日😀", 4, "é日😀", false},
+		{"at the limit in runes", "é日😀", 3, "é日😀", false},
 		{"one rune over the limit", "é日😀x", 3, "é日😀" + truncationSuffix, true},
 		{"invalid run immediately after the limit", "ab\xff\xfe", 2, "ab" + truncationSuffix, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, truncated := truncateString(tt.in, tt.maxLength)
 			if got != tt.want || truncated != tt.wantTrunc {
-				t.Errorf("truncateString returned %d bytes, truncated=%t; want %d bytes, truncated=%t", len(got), truncated, len(tt.want), tt.wantTrunc)
+				t.Errorf("truncateString(%q, %d) = (%q, %v), want (%q, %v)", tt.in, tt.maxLength, got, truncated, tt.want, tt.wantTrunc)
 			}
 			if !utf8.ValidString(got) {
 				t.Error("truncateString returned invalid UTF-8")
