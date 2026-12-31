@@ -687,7 +687,7 @@ func TestDatabaseService_AppendEvent_PreservesInputEventTempState(t *testing.T) 
 }
 
 func TestDatabaseService_AppendEvent_FailurePreservesSession(t *testing.T) {
-	for _, failure := range []string{"canceled", "insert", "commit", "stale", "deleted"} {
+	for _, failure := range []string{"canceled", "insert", "read app state", "read user state", "commit", "stale", "deleted"} {
 		t.Run(failure, func(t *testing.T) {
 			s := emptyService(t)
 			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -740,6 +740,22 @@ func TestDatabaseService_AppendEvent_FailurePreservesSession(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = callback.Remove("test:fail_append") })
+			case "read app state", "read user state":
+				table := "app_states"
+				if failure == "read user state" {
+					table = "user_states"
+				}
+				wantErr = errors.New("injected read failure")
+				callback := s.db.Callback().Query()
+				// Fail only the locking read, so Get can still read the row.
+				if err := callback.Before("gorm:query").Register("test:fail_read", func(tx *gorm.DB) {
+					if _, locking := tx.Statement.Clauses["FOR"]; locking && tx.Statement.Table == table {
+						_ = tx.AddError(wantErr)
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = callback.Remove("test:fail_read") })
 			case "commit":
 				wantErr = errors.New("injected commit failure")
 				db, err := s.db.DB()
@@ -1022,8 +1038,8 @@ func TestEventsSharingATimestampComeBackInAStableOrder(t *testing.T) {
 // read the old row and the later write drops the earlier one's keys. SQLite
 // serializes writers and drops the FOR UPDATE clause, so this test checks the
 // statements AppendEvent issues rather than reproducing the race: only the
-// scopes the event changes are inserted and locked, and the app row is locked
-// before the user row is touched, the order Create writes them in.
+// scopes the event changes are inserted, locked and read, and the app row is
+// locked before the user row is touched, the order Create writes them in.
 func TestDatabaseService_AppendEvent_LocksSharedStateRows(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -1032,12 +1048,10 @@ func TestDatabaseService_AppendEvent_LocksSharedStateRows(t *testing.T) {
 	}{
 		{
 			name: "no delta",
-			want: []string{"select app_states", "select user_states"},
 		},
 		{
 			name:  "session only",
 			delta: map[string]any{"s": 1},
-			want:  []string{"select app_states", "select user_states"},
 		},
 		{
 			name:  "app only",
@@ -1045,14 +1059,12 @@ func TestDatabaseService_AppendEvent_LocksSharedStateRows(t *testing.T) {
 			want: []string{
 				"insert app_states on conflict do nothing",
 				"select app_states for update",
-				"select user_states",
 			},
 		},
 		{
 			name:  "user only",
 			delta: map[string]any{"user:u": 2},
 			want: []string{
-				"select app_states",
 				"insert user_states on conflict do nothing",
 				"select user_states for update",
 			},
