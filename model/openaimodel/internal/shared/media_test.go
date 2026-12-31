@@ -15,6 +15,7 @@
 package shared
 
 import (
+	"encoding/base64"
 	"errors"
 	"reflect"
 	"strings"
@@ -304,6 +305,126 @@ func TestDataURLTrimsTheDeclaredMIMEType(t *testing.T) {
 			}
 			if got := media[0].DataURL(); got != tt.want {
 				t.Errorf("DataURL() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMediaDataURL_EdgeCases(t *testing.T) {
+	tests := []struct {
+		name string
+		m    Media
+		want string
+	}{
+		{
+			// Holding bytes does not make media inline. Only the source says
+			// so, and the zero source is not MediaSourceData.
+			name: "bytes without a source are not inline",
+			m:    Media{MIMEType: "image/png", Data: []byte{1}},
+			want: "",
+		},
+		{
+			name: "no bytes leaves the payload empty",
+			m:    Media{Source: MediaSourceData, MIMEType: "image/png"},
+			want: "data:image/png;base64,",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.m.DataURL(); got != tt.want {
+				t.Errorf("DataURL() differs from expected output: got %d bytes, want %d", len(got), len(tt.want))
+			}
+		})
+	}
+}
+
+// TestMediaDataURL_ChunkBoundariesAndBinary holds DataURL to the encoding of
+// the same bytes in one piece. DataURL encodes 768 bytes at a time, so the
+// lengths sit on either side of one chunk and of two: padding belongs at the
+// end of the payload and nowhere inside it, whatever is left over for the last
+// chunk.
+func TestMediaDataURL_ChunkBoundariesAndBinary(t *testing.T) {
+	const prefix = "data:application/octet-stream;base64,"
+	for _, n := range []int{767, 768, 769, 770, 1536, 1537} {
+		data := make([]byte, n)
+		for i := range data {
+			// Every byte value appears, and the sequence shifts by one every
+			// 256 bytes so that no two chunks are alike. Plain byte(i) repeats
+			// every 256 bytes, which divides 768: each chunk would then hold
+			// the same bytes, and encoding the first one twice would pass.
+			data[i] = byte(i + i/256)
+		}
+		m := Media{Source: MediaSourceData, MIMEType: "application/octet-stream", Data: data}
+		got, want := m.DataURL(), prefix+base64.StdEncoding.EncodeToString(data)
+		if got == want {
+			continue
+		}
+		// The lengths agree for most ways of getting this wrong, so the
+		// failure names where the two part ways.
+		at := 0
+		for at < len(got) && at < len(want) && got[at] == want[at] {
+			at++
+		}
+		t.Errorf("DataURL() of %d bytes departs from the reference encoding at offset %d: got %d bytes, want %d", n, at, len(got), len(want))
+	}
+}
+
+// dataURLSink keeps a result reachable, so that the compiler cannot drop the
+// allocation being counted.
+var dataURLSink string
+
+// TestMediaDataURL_Allocations pins what DataURL costs. A data URL is a third
+// larger than the media it carries and media runs to megabytes, so building
+// one must allocate the URL itself and no intermediate copy of it.
+func TestMediaDataURL_Allocations(t *testing.T) {
+	tests := []struct {
+		name string
+		m    Media
+		want float64
+	}{
+		{
+			// 3054 bytes encode to 4072, which the 28 bytes of
+			// "data:application/pdf;base64," bring to 4100, four past the 4096
+			// the allocator rounds a smaller request up to. Dropping any of
+			// the four terms passed to Grow leaves the request at or below
+			// 4096 bytes and forces growth.
+			name: "inline data is one allocation",
+			m:    Media{Source: MediaSourceData, MIMEType: "application/pdf", Data: make([]byte, 3054)},
+			want: 1,
+		},
+		{
+			name: "media held elsewhere allocates nothing",
+			m:    Media{Source: MediaSourceFileID, MIMEType: "application/pdf", FileID: "file-abc"},
+			want: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := testing.AllocsPerRun(100, func() { dataURLSink = tt.m.DataURL() })
+			if got != tt.want {
+				t.Errorf("DataURL() allocated %v times per call, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func BenchmarkMediaDataURL(b *testing.B) {
+	for _, bm := range []struct {
+		name string
+		size int
+	}{
+		{"64B", 64},
+		{"4KiB", 4 << 10},
+		{"64KiB", 64 << 10},
+		{"1MiB", 1 << 20},
+		{"10MiB", 10 << 20},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			m := Media{Source: MediaSourceData, MIMEType: "application/pdf", Data: make([]byte, bm.size)}
+			b.ReportAllocs()
+			b.SetBytes(int64(bm.size))
+			for b.Loop() {
+				dataURLSink = m.DataURL()
 			}
 		})
 	}

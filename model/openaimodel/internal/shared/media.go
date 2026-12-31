@@ -17,6 +17,7 @@ package shared
 import (
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -100,7 +101,21 @@ func (m Media) DataURL() string {
 	if m.Source != MediaSourceData {
 		return ""
 	}
-	return fmt.Sprintf("data:%s;base64,%s", strings.TrimSpace(m.MIMEType), base64.StdEncoding.EncodeToString(m.Data))
+	const prefix, sep = "data:", ";base64,"
+	mime := strings.TrimSpace(m.MIMEType)
+	var b strings.Builder
+	b.Grow(len(prefix) + len(mime) + len(sep) + base64.StdEncoding.EncodedLen(len(m.Data)))
+	b.WriteString(prefix)
+	b.WriteString(mime)
+	b.WriteString(sep)
+	// Encode through a stack buffer so the builder's buffer is the only
+	// allocation; the chunk size is a multiple of 3 so only the last chunk is
+	// padded.
+	var buf [1024]byte
+	for chunk := range slices.Chunk(m.Data, len(buf)/4*3) {
+		b.Write(base64.StdEncoding.AppendEncode(buf[:0], chunk))
+	}
+	return b.String()
 }
 
 // ClassifyMedia reduces a part's media fields to [Media] values, in the order
