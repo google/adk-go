@@ -17,9 +17,13 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"math"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
@@ -853,4 +858,324 @@ func TestUnrepresentableLogAttributesAreDropped(t *testing.T) {
 	if got := spans[0].Logs[0].Attributes; got != nil {
 		t.Errorf("attributes = %v, want none", got)
 	}
+}
+
+// hookSpan records whether its attributes were read, and runs onAttrs while
+// they are.
+type hookSpan struct {
+	sdktrace.ReadOnlySpan
+	onAttrs     func()
+	attrsCalled atomic.Bool
+}
+
+func (h *hookSpan) Attributes() []attribute.KeyValue {
+	h.attrsCalled.Store(true)
+	if h.onAttrs != nil {
+		h.onAttrs()
+	}
+	return h.ReadOnlySpan.Attributes()
+}
+
+func testSpanContext(spanID trace.SpanID, flags trace.TraceFlags) trace.SpanContext {
+	return trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID{1}, SpanID: spanID, TraceFlags: flags})
+}
+
+// testSpan returns an ended span of session "s1".
+func testSpan(spanID trace.SpanID, flags trace.TraceFlags) *hookSpan {
+	return &hookSpan{ReadOnlySpan: tracetest.SpanStub{
+		Name:        "span",
+		SpanContext: testSpanContext(spanID, flags),
+		Attributes:  []attribute.KeyValue{semconv.GenAIConversationID("s1")},
+	}.Snapshot()}
+}
+
+func testLogRecord(spanID trace.SpanID, flags trace.TraceFlags) *sdklog.Record {
+	var r sdklog.Record
+	r.SetTraceID(trace.TraceID{1})
+	r.SetSpanID(spanID)
+	r.SetTraceFlags(flags)
+	return &r
+}
+
+// whileStoreLocked runs f with the store lock held, and fails the test if f
+// waits for it.
+func whileStoreLocked(t *testing.T, dt *DebugTelemetry, f func()) {
+	t.Helper()
+	dt.store.mu.Lock()
+	defer dt.store.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("the call waited for the store lock")
+	}
+}
+
+func TestDebugSpanProcessorOnEnd(t *testing.T) {
+	t.Run("unsampled span is skipped without the store lock", func(t *testing.T) {
+		dt, _, _ := setup(t)
+		sp := dt.SpanProcessor()
+		// What a RecordOnly sampling decision hands to OnEnd.
+		span := testSpan(trace.SpanID{1}, 0)
+
+		whileStoreLocked(t, dt, func() { sp.OnEnd(span) })
+
+		if span.attrsCalled.Load() {
+			t.Error("OnEnd() read the attributes of an unsampled span")
+		}
+		if got := len(dt.store.recordsBySpanID); got != 0 {
+			t.Errorf("len(recordsBySpanID) = %d, want 0 for an unsampled span", got)
+		}
+	})
+
+	t.Run("sampled span is converted outside the store lock", func(t *testing.T) {
+		dt, _, _ := setup(t)
+		span := testSpan(trace.SpanID{1}, trace.FlagsSampled)
+		span.onAttrs = func() {
+			if !dt.store.mu.TryLock() {
+				t.Error("OnEnd() read the span attributes while holding the store lock")
+				return
+			}
+			dt.store.mu.Unlock()
+		}
+
+		dt.SpanProcessor().OnEnd(span)
+
+		if got := len(dt.GetSpansBySessionID("s1")); got != 1 {
+			t.Errorf("len(GetSpansBySessionID()) = %d, want 1", got)
+		}
+	})
+}
+
+func TestDebugLogProcessorEnabled(t *testing.T) {
+	tests := []struct {
+		name     string
+		spanID   trace.SpanID
+		flags    trace.TraceFlags
+		shutdown bool
+		want     bool
+	}{
+		{name: "unsampled valid span ID", spanID: trace.SpanID{1}},
+		{name: "zero span ID with sampled flag", flags: trace.FlagsSampled},
+		{name: "sampled valid span ID", spanID: trace.SpanID{1}, flags: trace.FlagsSampled, want: true},
+		{name: "after shutdown", spanID: trace.SpanID{1}, flags: trace.FlagsSampled, shutdown: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dt, _, _ := setup(t)
+			lp := dt.LogProcessor()
+			if tt.shutdown {
+				if err := lp.Shutdown(t.Context()); err != nil {
+					t.Fatalf("Shutdown() error = %v, want nil", err)
+				}
+			}
+			ctx := trace.ContextWithSpanContext(t.Context(), testSpanContext(tt.spanID, tt.flags))
+			if got := lp.Enabled(ctx, sdklog.EnabledParameters{}); got != tt.want {
+				t.Errorf("Enabled() = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDebugLogProcessorOnEmit(t *testing.T) {
+	tests := []struct {
+		name       string
+		spanID     trace.SpanID
+		flags      trace.TraceFlags
+		wantStored bool
+	}{
+		{name: "zero span ID with sampled flag", flags: trace.FlagsSampled},
+		{name: "unsampled valid span ID", spanID: trace.SpanID{1}},
+		// The context carries no span: the record decides, not the context.
+		{name: "sampled record", spanID: trace.SpanID{1}, flags: trace.FlagsSampled, wantStored: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dt, _, _ := setup(t)
+			lp := dt.LogProcessor()
+			emit := func() {
+				if err := lp.OnEmit(t.Context(), testLogRecord(tt.spanID, tt.flags)); err != nil {
+					t.Errorf("OnEmit() error = %v, want nil", err)
+				}
+			}
+			if tt.wantStored {
+				emit()
+			} else {
+				whileStoreLocked(t, dt, emit)
+			}
+			if got := len(dt.store.recordsBySpanID) == 1; got != tt.wantStored {
+				t.Errorf("record stored = %t, want %t", got, tt.wantStored)
+			}
+		})
+	}
+}
+
+func TestDebugProcessorsShutdownAndForceFlush(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	dt, _, _ := setup(t)
+	sp, lp := dt.SpanProcessor(), dt.LogProcessor()
+	// A processor obtained separately keeps running when sp stops.
+	other := dt.SpanProcessor()
+
+	for _, p := range []struct {
+		name      string
+		processor interface {
+			Shutdown(context.Context) error
+			ForceFlush(context.Context) error
+		}
+	}{
+		{name: "span", processor: sp},
+		{name: "log", processor: lp},
+	} {
+		if err := p.processor.ForceFlush(t.Context()); err != nil {
+			t.Errorf("%s: ForceFlush() error = %v, want nil", p.name, err)
+		}
+		if err := p.processor.ForceFlush(canceled); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: ForceFlush(canceled) error = %v, want %v", p.name, err, context.Canceled)
+		}
+		if err := p.processor.Shutdown(canceled); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: first Shutdown(canceled) error = %v, want %v", p.name, err, context.Canceled)
+		}
+		if err := p.processor.Shutdown(canceled); err != nil {
+			t.Errorf("%s: repeated Shutdown(canceled) error = %v, want nil", p.name, err)
+		}
+		if err := p.processor.ForceFlush(canceled); err != nil {
+			t.Errorf("%s: ForceFlush(canceled) after Shutdown error = %v, want nil", p.name, err)
+		}
+	}
+
+	span := testSpan(trace.SpanID{1}, trace.FlagsSampled)
+	sp.OnEnd(span)
+	if span.attrsCalled.Load() {
+		t.Error("OnEnd() after Shutdown read the span attributes")
+	}
+	whileStoreLocked(t, dt, func() {
+		if err := lp.OnEmit(t.Context(), testLogRecord(trace.SpanID{1}, trace.FlagsSampled)); err != nil {
+			t.Errorf("OnEmit() after Shutdown error = %v, want nil", err)
+		}
+	})
+	if got := len(dt.store.recordsBySpanID); got != 0 {
+		t.Errorf("len(recordsBySpanID) = %d, want 0 after Shutdown", got)
+	}
+
+	other.OnEnd(testSpan(trace.SpanID{2}, trace.FlagsSampled))
+	if got := len(dt.GetSpansBySessionID("s1")); got != 1 {
+		t.Errorf("len(GetSpansBySessionID()) = %d, want 1 from the processor that was not shut down", got)
+	}
+}
+
+func TestDebugProcessorsConcurrent(t *testing.T) {
+	dt, _, _ := setup(t)
+	// The same sampled span is stored again and again, so the store hands the
+	// readers records that the writers are still appending to.
+	ctx := trace.ContextWithSpanContext(t.Context(), testSpanContext(trace.SpanID{1}, trace.FlagsSampled))
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			sp, lp := dt.SpanProcessor(), dt.LogProcessor()
+			for i := range 50 {
+				flags := trace.TraceFlags(i % 2)
+				lp.Enabled(ctx, sdklog.EnabledParameters{})
+				_ = lp.OnEmit(ctx, testLogRecord(trace.SpanID{1}, flags))
+				sp.OnEnd(testSpan(trace.SpanID{1}, flags))
+				dt.GetSpansBySessionID("s1")
+				dt.GetSpansByEventID("e1")
+				_ = lp.ForceFlush(ctx)
+			}
+			_ = sp.Shutdown(ctx)
+			_ = lp.Shutdown(ctx)
+		})
+	}
+	wg.Wait()
+
+	if got := len(dt.GetSpansBySessionID("s1")); got == 0 {
+		t.Error("len(GetSpansBySessionID()) = 0, want the sampled spans")
+	}
+}
+
+// BenchmarkDebugTelemetry measures the processors on the paths a model call
+// takes. Span and log IDs rotate over a fixed ring, so nothing in the store
+// grows with b.N: a trace is evicted before its ID comes round again, and logs
+// whose span never ends, which eviction does not reach, are cleared.
+func BenchmarkDebugTelemetry(b *testing.B) {
+	const ring = 128
+	attrs := make([]attribute.KeyValue, 10)
+	for i := range attrs {
+		attrs[i] = attribute.String("key"+strconv.Itoa(i), "value")
+	}
+	contexts := func(flags trace.TraceFlags) []context.Context {
+		ctxs := make([]context.Context, ring)
+		for i := range ctxs {
+			ctxs[i] = trace.ContextWithSpanContext(b.Context(), trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID:    trace.TraceID{1, byte(i)},
+				SpanID:     trace.SpanID{1, byte(i)},
+				TraceFlags: flags,
+			}))
+		}
+		return ctxs
+	}
+	sampled, unsampled := contexts(trace.FlagsSampled), contexts(0)
+	newDebugTelemetry := func(b *testing.B) *DebugTelemetry {
+		dt, err := NewDebugTelemetryWithConfig(&DebugTelemetryConfig{TraceCapacity: ring / 2})
+		if err != nil {
+			b.Fatalf("NewDebugTelemetryWithConfig() error = %v", err)
+		}
+		return dt
+	}
+
+	b.Run("SpanOnEnd_Sampled_Parallel", func(b *testing.B) {
+		sp := newDebugTelemetry(b).SpanProcessor()
+		spans := make([]sdktrace.ReadOnlySpan, ring)
+		for i := range spans {
+			spans[i] = tracetest.SpanStub{
+				Name:        "span",
+				SpanContext: trace.SpanContextFromContext(sampled[i]),
+				Attributes:  attrs,
+			}.Snapshot()
+		}
+		// One index for every worker, so that they walk the ring together.
+		var next atomic.Uint64
+		b.ReportAllocs()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				sp.OnEnd(spans[next.Add(1)%ring])
+			}
+		})
+	})
+
+	const eventName = "gen_ai.client.inference.operation.details"
+	// guarded is how instrumentation emits: it asks Enabled first, and builds
+	// the record only for a logger that takes it.
+	logBenchmark := func(name string, ctxs []context.Context, guarded bool) {
+		b.Run(name, func(b *testing.B) {
+			dt := newDebugTelemetry(b)
+			logger := sdklog.NewLoggerProvider(sdklog.WithProcessor(dt.LogProcessor())).Logger("bench")
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				ctx := ctxs[i%ring]
+				if !guarded || logger.Enabled(ctx, log.EnabledParameters{EventName: eventName}) {
+					var r log.Record
+					r.SetEventName(eventName)
+					r.AddAttributes(attrs...)
+					logger.Emit(ctx, r)
+				}
+				if i%1024 == 0 {
+					dt.store.mu.Lock()
+					clear(dt.store.recordsBySpanID)
+					dt.store.mu.Unlock()
+				}
+			}
+		})
+	}
+	logBenchmark("LogEmit_Sampled", sampled, false)
+	logBenchmark("LogEmit_Unsampled", unsampled, false)
+	logBenchmark("LogEnabledEmit_Sampled", sampled, true)
+	logBenchmark("LogEnabledEmit_Unsampled", unsampled, true)
 }

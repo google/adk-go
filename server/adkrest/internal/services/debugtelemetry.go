@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -104,14 +105,74 @@ func NewDebugTelemetryWithConfig(cfg *DebugTelemetryConfig) (*DebugTelemetry, er
 	}, nil
 }
 
+// SpanProcessor returns a synchronous span processor backed by d so ended
+// sampled spans are immediately visible to debug trace queries. Unlike
+// adk-python's SimpleSpanProcessor (cli/api_server.py), it uses a direct
+// processor instead of the Go SDK wrapper to keep sampling checks lock-free
+// and avoid wrapper overhead.
 func (d *DebugTelemetry) SpanProcessor() sdktrace.SpanProcessor {
-	// Use simple processor to avoid the lag between ending the span and it appearing in adk-web.
-	return sdktrace.NewSimpleSpanProcessor(d.store)
+	return &debugSpanProcessor{store: d.store}
 }
 
+// LogProcessor returns a synchronous log processor backed by d so emitted log
+// records for sampled spans are immediately visible to debug trace queries.
+// Enabled returns true only while active and for contexts carrying a valid,
+// sampled span ID.
 func (d *DebugTelemetry) LogProcessor() sdklog.Processor {
-	// Use simple processor to avoid the lag between logging and it appearing in adk-web.
-	return sdklog.NewSimpleProcessor(d.store)
+	return &debugLogProcessor{store: d.store}
+}
+
+type stopFlag struct {
+	stopped atomic.Bool
+}
+
+func (f *stopFlag) Shutdown(ctx context.Context) error {
+	if f.stopped.Swap(true) {
+		return nil
+	}
+	return ctx.Err()
+}
+
+func (f *stopFlag) ForceFlush(ctx context.Context) error {
+	if f.stopped.Load() {
+		return nil
+	}
+	return ctx.Err()
+}
+
+type debugSpanProcessor struct {
+	store *spanStore
+	stopFlag
+}
+
+func (*debugSpanProcessor) OnStart(context.Context, sdktrace.ReadWriteSpan) {}
+
+func (p *debugSpanProcessor) OnEnd(span sdktrace.ReadOnlySpan) {
+	if p.stopped.Load() || !span.SpanContext().IsSampled() {
+		return
+	}
+	p.store.addSpan(span)
+}
+
+type debugLogProcessor struct {
+	store *spanStore
+	stopFlag
+}
+
+func (p *debugLogProcessor) Enabled(ctx context.Context, _ sdklog.EnabledParameters) bool {
+	if p.stopped.Load() {
+		return false
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	return sc.SpanID().IsValid() && sc.IsSampled()
+}
+
+func (p *debugLogProcessor) OnEmit(_ context.Context, record *sdklog.Record) error {
+	if p.stopped.Load() || !record.SpanID().IsValid() || !record.TraceFlags().IsSampled() {
+		return nil
+	}
+	p.store.addLog(record)
+	return nil
 }
 
 // GetSpansByEventID returns spans associated with the given event ID.
@@ -463,64 +524,57 @@ func filterUnclosedAndSort(records []*spanRecord) []*spanRecord {
 	return filtered
 }
 
-// Export implements sdklog.Exporter.
-func (s *spanStore) Export(ctx context.Context, logRecords []sdklog.Record) error {
+func (s *spanStore) addLog(record *sdklog.Record) {
+	spanID := record.SpanID().String()
+	var attrs map[string]any
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		if attrs == nil {
+			attrs = make(map[string]any, record.AttributesLen())
+		}
+		attrs[string(kv.Key)] = telemetry.FromLogValue(kv.Value)
+		return true
+	})
+	eventName := record.EventName()
+	entry := DebugLog{
+		Body:              normalizeLogBody(eventName, telemetry.FromLogValue(record.Body())),
+		Attributes:        normalizeLogAttributes(eventName, attrs),
+		ObservedTimestamp: record.ObservedTimestamp().Format(time.RFC3339Nano),
+		TraceID:           record.TraceID().String(),
+		SpanID:            spanID,
+		EventName:         eventName,
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, log := range logRecords {
-		// Only sampled spans reach ExportSpans and enter the trace LRU.
-		if !log.SpanID().IsValid() || !log.TraceFlags().IsSampled() {
-			continue
-		}
-		spanID := log.SpanID().String()
-		record, ok := s.recordsBySpanID[spanID]
-		if !ok {
-			record = &spanRecord{}
-			s.recordsBySpanID[spanID] = record
-		}
-		var attrs map[string]any
-		log.WalkAttributes(func(kv attribute.KeyValue) bool {
-			if attrs == nil {
-				attrs = make(map[string]any, log.AttributesLen())
-			}
-			attrs[string(kv.Key)] = telemetry.FromLogValue(kv.Value)
-			return true
-		})
-		record.Logs = append(record.Logs, DebugLog{
-			Body:              normalizeLogBody(log.EventName(), telemetry.FromLogValue(log.Body())),
-			Attributes:        normalizeLogAttributes(log.EventName(), attrs),
-			ObservedTimestamp: log.ObservedTimestamp().Format(time.RFC3339Nano),
-			TraceID:           log.TraceID().String(),
-			SpanID:            log.SpanID().String(),
-			EventName:         log.EventName(),
-		})
+	rec, ok := s.recordsBySpanID[spanID]
+	if !ok {
+		rec = &spanRecord{}
+		s.recordsBySpanID[spanID] = rec
 	}
-	return nil
+	rec.Logs = append(rec.Logs, entry)
 }
 
-// ExportSpans implements [sdktrace.SpanExporter].
-func (s *spanStore) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+func (s *spanStore) addSpan(span sdktrace.ReadOnlySpan) {
+	attrs := convertAttrs(span.Attributes())
+	sc := span.SpanContext()
+	spanID := sc.SpanID().String()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, span := range spans {
-		attrs := convertAttrs(span.Attributes())
-		spanID := span.SpanContext().SpanID().String()
-		record, ok := s.recordsBySpanID[spanID]
-		if !ok {
-			record = &spanRecord{}
-			s.recordsBySpanID[spanID] = record
-		}
-
-		record.Name = span.Name()
-		record.StartTime = span.StartTime()
-		record.EndTime = span.EndTime()
-		record.Context = span.SpanContext()
-		record.ParentSpanID = span.Parent().SpanID()
-		record.Attributes = attrs
-
-		s.updateSpanIndexes(record)
+	record, ok := s.recordsBySpanID[spanID]
+	if !ok {
+		record = &spanRecord{}
+		s.recordsBySpanID[spanID] = record
 	}
-	return nil
+
+	record.Name = span.Name()
+	record.StartTime = span.StartTime()
+	record.EndTime = span.EndTime()
+	record.Context = sc
+	record.ParentSpanID = span.Parent().SpanID()
+	record.Attributes = attrs
+
+	s.updateSpanIndexes(record)
 }
 
 func (s *spanStore) updateSpanIndexes(span *spanRecord) {
@@ -581,14 +635,4 @@ func (s *spanStore) evictTraceIDsBySessionID(sessionID, traceID string) {
 			delete(s.traceIDsBySessionID, sessionID)
 		}
 	}
-}
-
-// ForceFlush implements sdklog.Exporter and sdktrace.SpanProcessor.
-func (s *spanStore) ForceFlush(ctx context.Context) error {
-	return nil
-}
-
-// Shutdown implements sdklog.Exporter and sdktrace.SpanProcessor.
-func (s *spanStore) Shutdown(ctx context.Context) error {
-	return nil
 }
