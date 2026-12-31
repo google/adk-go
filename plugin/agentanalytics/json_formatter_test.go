@@ -4811,6 +4811,86 @@ func TestContentSummary_ContentDeniedFailedUploadTruncatedPinsIsTruncated(t *tes
 	}
 }
 
+func TestTruncateString(t *testing.T) {
+	runInParallel(t)
+	for _, tt := range []struct {
+		name      string
+		in        string
+		maxLength int
+		want      string
+		wantTrunc bool
+	}{
+		{"empty at zero limit", "", 0, "", false},
+		{"non-empty at zero limit", "abc", 0, truncationSuffix, true},
+		{"over in bytes but under in runes", "é日😀", 4, "é日😀", false},
+		{"at the limit in runes", "é日😀", 3, "é日😀", false},
+		{"one rune over the limit", "é日😀x", 3, "é日😀" + truncationSuffix, true},
+		{"invalid run immediately after the limit", "ab\xff\xfe", 2, "ab" + truncationSuffix, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, truncated := truncateString(tt.in, tt.maxLength)
+			if got != tt.want || truncated != tt.wantTrunc {
+				t.Errorf("truncateString(%q, %d) = (%q, %v), want (%q, %v)", tt.in, tt.maxLength, got, truncated, tt.want, tt.wantTrunc)
+			}
+			if !utf8.ValidString(got) {
+				t.Error("truncateString returned invalid UTF-8")
+			}
+		})
+	}
+}
+
+func TestTruncateString_Allocations(t *testing.T) {
+	// This pure string operation allocates the same under -race, the only mode CI runs.
+	ascii := strings.Repeat("a", 4096)
+	multi := strings.Repeat("é", 4096)
+	for _, tt := range []struct {
+		name       string
+		in         string
+		maxLength  int
+		want       string
+		wantTrunc  bool
+		wantAllocs float64
+	}{
+		{"ASCII within limit", ascii, 4096, ascii, false, 0},
+		{"multi-byte within limit", multi, 4096, multi, false, 0},
+		{"truncate over limit", ascii, 2048, ascii[:2048] + truncationSuffix, true, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var got string
+			var truncated bool
+			allocs := testing.AllocsPerRun(100, func() {
+				got, truncated = truncateString(tt.in, tt.maxLength)
+			})
+			if got != tt.want || truncated != tt.wantTrunc {
+				t.Errorf("truncateString returned %d bytes, truncated=%t; want %d bytes, truncated=%t", len(got), truncated, len(tt.want), tt.wantTrunc)
+			}
+			if allocs != tt.wantAllocs {
+				t.Errorf("truncateString allocated %v times per call, want %v", allocs, tt.wantAllocs)
+			}
+		})
+	}
+}
+
+func BenchmarkTruncateString(b *testing.B) {
+	for _, bm := range []struct {
+		name      string
+		in        string
+		maxLength int
+	}{
+		{"ASCII_256B_Within", strings.Repeat("a", 256), 500 * 1024},
+		{"ASCII_400KiB_Within", strings.Repeat("a", 400*1024), 500 * 1024},
+		{"ASCII_1MiB_To_500KiB", strings.Repeat("a", 1024*1024), 500 * 1024},
+		{"MultiByte_Within", strings.Repeat("é", 400*1024), 400 * 1024},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				truncateString(bm.in, bm.maxLength)
+			}
+		})
+	}
+}
+
 // TestJSONFormatter_InvalidUTF8 checks that every string that the formatter
 // writes is valid UTF-8, with each run of invalid bytes replaced with one
 // U+FFFD, whether the string is shorter than the limit, longer, or not
