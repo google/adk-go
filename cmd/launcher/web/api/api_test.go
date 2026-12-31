@@ -15,6 +15,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -28,6 +29,10 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/log"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -36,6 +41,7 @@ import (
 	"google.golang.org/adk/v2/server/adkrest"
 	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/telemetry"
 )
 
 // stubREST mimics the shape of the real ADK REST router: gorilla/mux with
@@ -1015,5 +1021,90 @@ func TestSetupSubroutersDoesNotOverwriteCallerAllowedOrigins(t *testing.T) {
 
 	if want := []string{"https://a.example", "https://untouched.example"}; !slices.Equal(backing, want) {
 		t.Errorf("caller backing array = %q, want %q", backing, want)
+	}
+}
+
+// TestSetupSubroutersTelemetryOptions checks that the debug trace processors
+// are registered only when the debug routes are served. Without them, an
+// embedder that configured logs alone must not be handed a TracerProvider.
+func TestSetupSubroutersTelemetryOptions(t *testing.T) {
+	// Exporters and samplers configured in the environment would add providers
+	// of their own.
+	for _, name := range []string{
+		"OTEL_EXPORTER_OTLP_ENDPOINT",
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+		"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+		"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+		"OTEL_TRACES_SAMPLER",
+	} {
+		t.Setenv(name, "")
+	}
+	rootAgent, err := agent.New(agent.Config{Name: "app1", Description: "root agent"})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+
+	tests := []struct {
+		name        string
+		args        []string
+		wantOptions int
+		wantDebug   bool
+	}{
+		{name: "flag absent", wantOptions: 1},
+		{name: "flag set", args: []string{"-include_debug_api"}, wantOptions: 3, wantDebug: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := NewLauncher()
+			if _, err := l.Parse(tt.args); err != nil {
+				t.Fatalf("Parse() error = %v", err)
+			}
+			cfg := &launcher.Config{
+				AgentLoader:    agent.NewSingleLoader(rootAgent),
+				SessionService: session.InMemoryService(),
+				// The embedder's own option: logs alone, no tracing.
+				TelemetryOptions: []telemetry.Option{telemetry.WithLogRecordProcessors(sdklog.NewSimpleProcessor(nil))},
+			}
+			router := mux.NewRouter().StrictSlash(true)
+			if err := l.SetupSubrouters(router, cfg); err != nil {
+				t.Fatalf("SetupSubrouters() error = %v", err)
+			}
+			if got := len(cfg.TelemetryOptions); got != tt.wantOptions {
+				t.Errorf("len(TelemetryOptions) = %d, want %d", got, tt.wantOptions)
+			}
+
+			providers, err := telemetry.New(t.Context(), cfg.TelemetryOptions...)
+			if err != nil {
+				t.Fatalf("telemetry.New() error = %v", err)
+			}
+			t.Cleanup(func() { _ = providers.Shutdown(context.Background()) })
+			if providers.LoggerProvider == nil {
+				t.Fatal("LoggerProvider = nil, want the one the embedder's option asks for")
+			}
+			if got := providers.TracerProvider != nil; got != tt.wantDebug {
+				t.Fatalf("TracerProvider set = %t, want %t", got, tt.wantDebug)
+			}
+			if !tt.wantDebug {
+				return
+			}
+
+			ctx, span := providers.TracerProvider.Tracer("test").Start(t.Context(), "debug-span",
+				trace.WithAttributes(attribute.String("gen_ai.conversation.id", "s1")))
+			var r log.Record
+			r.SetEventName("debug-log")
+			providers.LoggerProvider.Logger("test").Emit(ctx, r)
+			span.End()
+
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/debug/trace/session/s1", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/debug/trace/session/s1 status = %d, want %d", rec.Code, http.StatusOK)
+			}
+			for _, want := range []string{"debug-span", "debug-log"} {
+				if got := rec.Body.String(); !strings.Contains(got, want) {
+					t.Errorf("GET /api/debug/trace/session/s1 body does not contain %q", want)
+				}
+			}
+		})
 	}
 }

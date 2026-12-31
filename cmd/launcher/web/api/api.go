@@ -340,7 +340,17 @@ func (a *apiLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 		return fmt.Errorf("failed to create REST server: %w", err)
 	}
 
-	config.TelemetryOptions = append(config.TelemetryOptions, telemetry.WithSpanProcessors(restServer.SpanProcessor()), telemetry.WithLogRecordProcessors(restServer.LogProcessor()))
+	// Register debug processors only when debug routes are served, matching
+	// adk-python@22d9bd69 (api_server.py:1645), and leave TracerProvider unset
+	// when nothing else configures tracing, omitting the deprecated empty
+	// TracerProvider() fallback (api_server.py:1042).
+	if a.config.includeDebugAPI {
+		config.TelemetryOptions = append(
+			config.TelemetryOptions,
+			telemetry.WithSpanProcessors(restServer.SpanProcessor()),
+			telemetry.WithLogRecordProcessors(restServer.LogProcessor()),
+		)
+	}
 
 	// Wrap it with CORS middleware, over the same origins the REST server was
 	// given.
