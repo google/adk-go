@@ -58,6 +58,7 @@ type gcsWriter interface {
 	io.Closer // Provides Close() error
 	SetContentType(string)
 	SetMetadata(map[string]string)
+	SetChunkSize(int)
 }
 
 // ---------------------- Wrapper Implementations for Real gcs Types --------------------------------
@@ -157,6 +158,10 @@ func (g *gcsWriterWrapper) SetContentType(cType string) {
 
 func (g *gcsWriterWrapper) SetMetadata(metadata map[string]string) {
 	g.w.Metadata = metadata
+}
+
+func (g *gcsWriterWrapper) SetChunkSize(size int) {
+	g.w.ChunkSize = size
 }
 
 var (
