@@ -298,6 +298,14 @@ func Test_inMemoryService_SearchMemory_TokenizationNFCAndScriptSplitting(t *test
 		},
 		{name: "Devanagari prefix", text: "\u0939\u093f\u0928\u094d\u0926\u0940", query: "\u0939", want: 1},
 		{name: "uncomposed combining mark stays in the word", text: "q\u0301", query: "q", want: 0},
+		{name: "keycap emoji before a word", text: "1\uFE0F\u20E3Install the app", query: "Install", want: 1},
+		{name: "keycap emoji without a variation selector", text: "1\u20E3Install the app", query: "Install", want: 1},
+		{name: "keycap emoji after a word", text: "Step1\uFE0F\u20E3 install", query: "Step", want: 1},
+		{name: "keycap emoji between Chinese and Latin words", text: "步骤1\uFE0F\u20E3Install", query: "Install", want: 1},
+		{name: "keycap emoji before a word in the query", text: "Install the app", query: "1\uFE0F\u20E3Install", want: 1},
+		{name: "keycap emoji on its own", text: "1\uFE0F\u20E3Install the app", query: "1\uFE0F\u20E3", want: 1},
+		{name: "keycap emoji does not match another digit", text: "1\uFE0F\u20E3Install the app", query: "2\uFE0F\u20E3", want: 0},
+		{name: "digit before a word is not split", text: "1Install the app", query: "Install", want: 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := memory.InMemoryService()
