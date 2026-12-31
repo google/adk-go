@@ -595,9 +595,24 @@ const (
 // Python's datetime. float64 cannot represent epoch seconds to nanosecond
 // precision, so a finer value would only encode rounding noise.
 func (e *Event) UnmarshalJSON(b []byte) error {
-	if err := e.unmarshalJSON(b); err != nil {
+	type alias Event // strips methods, so json does not recurse into this one
+	// Timestamp is a value rather than a *flexTimestamp: on null,
+	// encoding/json sets a pointer field to nil and allocates a new target for
+	// a later duplicate key, which would leave e.Timestamp stale.
+	aux := struct {
+		Timestamp flexTimestamp `json:"timestamp"`
+		*alias
+	}{
+		Timestamp: flexTimestamp{t: e.Timestamp},
+		alias:     (*alias)(e),
+	}
+	if err := json.Unmarshal(b, &aux); err != nil {
 		return err
 	}
+	if aux.Timestamp.err != nil {
+		return aux.Timestamp.err
+	}
+	e.Timestamp = aux.Timestamp.t
 	// adk-python's node_info field is not Optional, and it dumps with
 	// exclude_none, so every event it writes carries a nodeInfo object even
 	// for non-workflow events. Decoding that yields a non-nil pointer to an
@@ -611,42 +626,39 @@ func (e *Event) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-func (e *Event) unmarshalJSON(b []byte) error {
-	type alias Event // strips methods, so json does not recurse into this one
+// flexTimestamp decodes a JSON event timestamp from either an RFC 3339 string
+// or a JSON number of epoch seconds (resolved to UTC microseconds). Parse and
+// range errors are stored in err rather than returned directly from
+// UnmarshalJSON because encoding/json before its v2 implementation stops at
+// the first error an Unmarshaler returns; deferring them lets sibling fields
+// finish decoding and preserves their error precedence.
+type flexTimestamp struct {
+	t   time.Time
+	err error
+}
 
-	// Fast path: a timestamp this package wrote decodes directly, so reading
-	// back our own events does not pay for the retry below. An event sourced
-	// from adk-python carries a numeric timestamp and always takes the retry,
-	// so this is a fast path for one writer, not for every read.
-	before := *e
-	if err := json.Unmarshal(b, (*alias)(e)); err == nil {
+func (f *flexTimestamp) UnmarshalJSON(b []byte) error {
+	// encoding/json invokes UnmarshalJSON on an addressable non-pointer field
+	// even for null (unlike a settable pointer). Treat null as a strict no-op,
+	// preserving both a pre-populated timestamp and any earlier parse error.
+	if string(b) == "null" {
 		return nil
 	}
-
-	// Something did not decode. Retry with the timestamp held back, since that
-	// is the field that legitimately differs between ADK runtimes. Restore the
-	// original value first: the failed attempt may have partly overwritten it,
-	// and decoding into an already-populated Event leaves absent fields alone.
-	*e = before
-	aux := struct {
-		Timestamp json.RawMessage `json:"timestamp"`
-		*alias
-	}{alias: (*alias)(e)}
-	if err := json.Unmarshal(b, &aux); err != nil {
-		return err
-	}
-	if len(aux.Timestamp) == 0 || string(aux.Timestamp) == "null" {
-		return nil
-	}
-	if aux.Timestamp[0] == '"' {
-		if err := e.Timestamp.UnmarshalJSON(aux.Timestamp); err != nil {
-			return fmt.Errorf("session: decoding event timestamp %s: %w", aux.Timestamp, err)
+	// encoding/json only calls UnmarshalJSON with a validated, non-empty JSON
+	// value, so b[0] is safe to read.
+	if b[0] == '"' {
+		var ts time.Time
+		if err := ts.UnmarshalJSON(b); err != nil {
+			f.err = fmt.Errorf("session: decoding event timestamp %s: %w", b, err)
+			return nil
 		}
+		f.t, f.err = ts, nil
 		return nil
 	}
 	var secs float64
-	if err := json.Unmarshal(aux.Timestamp, &secs); err != nil {
-		return fmt.Errorf("session: decoding event timestamp %s: %w", aux.Timestamp, err)
+	if err := json.Unmarshal(b, &secs); err != nil {
+		f.err = fmt.Errorf("session: decoding event timestamp %s: %w", b, err)
+		return nil
 	}
 	micros := math.Round(secs * 1e6)
 	// Reject anything outside the calendar. Two things land here: a float64 too
@@ -656,8 +668,9 @@ func (e *Event) unmarshalJSON(b []byte) error {
 	// instant tens of thousands of years out. Both are better as errors than as
 	// an event that sorts into the far future.
 	if math.IsNaN(micros) || micros < minTimestampMicros || micros > maxTimestampMicros {
-		return fmt.Errorf("session: event timestamp %s is not a plausible date", aux.Timestamp)
+		f.err = fmt.Errorf("session: event timestamp %s is not a plausible date", b)
+		return nil
 	}
-	e.Timestamp = time.UnixMicro(int64(micros)).UTC()
+	f.t, f.err = time.UnixMicro(int64(micros)).UTC(), nil
 	return nil
 }

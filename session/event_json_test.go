@@ -17,6 +17,7 @@ package session_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"testing"
@@ -177,6 +178,26 @@ func TestEventUnmarshalTimestampDialects(t *testing.T) {
 			want: time.Unix(0, -500000000).UTC(),
 		},
 		{
+			name: "half a microsecond rounds away from zero",
+			in:   `{"id":"e","timestamp":5e-7}`,
+			want: time.UnixMicro(1).UTC(),
+		},
+		{
+			name: "negative half a microsecond rounds away from zero",
+			in:   `{"id":"e","timestamp":-5e-7}`,
+			want: time.UnixMicro(-1).UTC(),
+		},
+		{
+			name: "first second of year 1",
+			in:   `{"id":"e","timestamp":-62135596800}`,
+			want: time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name: "last second of year 9999",
+			in:   `{"id":"e","timestamp":253402300799}`,
+			want: time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
+		},
+		{
 			name: "absent",
 			in:   `{"id":"e"}`,
 			want: time.Time{},
@@ -221,6 +242,9 @@ func TestEventUnmarshalTimestampInvalid(t *testing.T) {
 		// Epoch milliseconds read as seconds. Decodes without complaint to the
 		// year 56887, which sorts after every real event.
 		`{"timestamp":1733040000000}`,
+		// One second outside years 1 to 9999, on either side.
+		`{"timestamp":-62135596801}`,
+		`{"timestamp":253402300800}`,
 	} {
 		got := &session.Event{}
 		if err := json.Unmarshal([]byte(in), got); err == nil {
@@ -264,33 +288,188 @@ func TestEventUnmarshalLegacyFieldNames(t *testing.T) {
 	}
 }
 
+// priorTimestamp is what the tests below put in an Event before decoding into
+// it. Its zone is one no decode produces, so a test can tell the timestamp
+// was left alone from its having been decoded to the same instant.
+var priorTimestamp = time.Date(2020, 1, 2, 3, 4, 5, 0, time.FixedZone("UTC+2", 2*60*60))
+
 // TestEventUnmarshalIntoPopulatedEvent covers decoding into an Event that
 // already holds values. encoding/json leaves fields absent from the payload
-// alone, and the timestamp retry inside UnmarshalJSON must not change that.
+// alone, and UnmarshalJSON must do the same for the timestamp it decodes
+// itself, whether the key is absent or null.
 func TestEventUnmarshalIntoPopulatedEvent(t *testing.T) {
+	decoded := time.Unix(1733040000, 0).UTC()
 	tests := []struct {
-		name string
-		in   string
+		name   string
+		in     string
+		wantID string
+		want   time.Time
 	}{
-		{"string timestamp", `{"id":"new","timestamp":"2024-12-01T08:00:00Z"}`},
-		{"numeric timestamp", `{"id":"new","timestamp":1733040000}`},
+		{"string timestamp", `{"id":"new","timestamp":"2024-12-01T08:00:00Z"}`, "new", decoded},
+		{"numeric timestamp", `{"id":"new","timestamp":1733040000}`, "new", decoded},
+		{"absent timestamp", `{"id":"new"}`, "new", priorTimestamp},
+		{"null timestamp", `{"id":"new","timestamp":null}`, "new", priorTimestamp},
+		{"null document", `null`, "", priorTimestamp},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := &session.Event{Branch: "preexisting", Author: "keepme"}
+			got := &session.Event{Timestamp: priorTimestamp, Branch: "preexisting", Author: "keepme"}
 			if err := json.Unmarshal([]byte(tt.in), got); err != nil {
 				t.Fatalf("Unmarshal() failed: %v", err)
 			}
 			want := &session.Event{
-				ID:        "new",
-				Timestamp: time.Unix(1733040000, 0).UTC(),
+				ID:        tt.wantID,
+				Timestamp: tt.want,
 				Branch:    "preexisting",
 				Author:    "keepme",
 			}
 			if diff := cmp.Diff(want, got); diff != "" {
 				t.Errorf("mismatch (-want +got):\n%s", diff)
 			}
+			// cmp compares instants, so the zone needs its own check.
+			if got, want := got.Timestamp.Format(time.RFC3339), tt.want.Format(time.RFC3339); got != want {
+				t.Errorf("Timestamp = %s, want %s", got, want)
+			}
 		})
+	}
+}
+
+// TestEventUnmarshalTimestampLocation covers the zone a decoded timestamp
+// carries. Epoch seconds name no zone and come back in UTC whatever the local
+// zone of the process is, while an RFC 3339 string keeps the offset it was
+// written with.
+func TestEventUnmarshalTimestampLocation(t *testing.T) {
+	t.Run("epoch seconds", func(t *testing.T) {
+		got := &session.Event{}
+		if err := json.Unmarshal([]byte(`{"timestamp":1733040000}`), got); err != nil {
+			t.Fatalf("Unmarshal() failed: %v", err)
+		}
+		// Compared by identity: time.Local is a different location even on a
+		// host whose local zone is UTC.
+		if loc := got.Timestamp.Location(); loc != time.UTC {
+			t.Errorf("Timestamp.Location() = %v, want %v", loc, time.UTC)
+		}
+	})
+	t.Run("rfc3339 offset", func(t *testing.T) {
+		got := &session.Event{}
+		if err := json.Unmarshal([]byte(`{"timestamp":"2024-12-01T10:00:00+02:00"}`), got); err != nil {
+			t.Fatalf("Unmarshal() failed: %v", err)
+		}
+		if _, offset := got.Timestamp.Zone(); offset != 2*60*60 {
+			t.Errorf("Timestamp zone offset = %d seconds, want %d", offset, 2*60*60)
+		}
+	})
+}
+
+// decodeErrKind names the error type a failed decode wraps, so that a test can
+// tell a field's type error from a timestamp's parse error without matching
+// on error text.
+func decodeErrKind(err error) string {
+	if err == nil {
+		return "none"
+	}
+	if _, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
+		return "type"
+	}
+	if _, ok := errors.AsType[*time.ParseError](err); ok {
+		return "parse"
+	}
+	return "other"
+}
+
+// TestEventUnmarshalTimestampErrors covers a timestamp that fails to decode,
+// alone and next to another field that also fails. The other field's error is
+// the one reported, whichever of the two comes first in the document. Fields
+// after a bad timestamp are still decoded, and the Event keeps the timestamp
+// it had.
+func TestEventUnmarshalTimestampErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		in         string
+		wantErr    string
+		wantAuthor string
+	}{
+		{"malformed string", `{"timestamp":"not-a-date"}`, "parse", "keepme"},
+		{"float64 overflow", `{"timestamp":1e400}`, "type", "keepme"},
+		{"out of range before another field", `{"timestamp":1e300,"author":"after"}`, "other", "after"},
+		{"field error before a malformed timestamp", `{"actions":123,"timestamp":"bad"}`, "type", "keepme"},
+		{"field error after a malformed timestamp", `{"timestamp":"bad","author":123}`, "type", "keepme"},
+		{"field error after a valid timestamp", `{"timestamp":1733040000,"author":123}`, "type", "keepme"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := &session.Event{Timestamp: priorTimestamp, Author: "keepme"}
+			err := json.Unmarshal([]byte(tt.in), got)
+			if kind := decodeErrKind(err); kind != tt.wantErr {
+				t.Errorf("Unmarshal() error kind = %q, want %q", kind, tt.wantErr)
+			}
+			if got.Author != tt.wantAuthor {
+				t.Errorf("Author = %q, want %q", got.Author, tt.wantAuthor)
+			}
+			if got, want := got.Timestamp.Format(time.RFC3339), priorTimestamp.Format(time.RFC3339); got != want {
+				t.Errorf("Timestamp = %s, want it left at %s", got, want)
+			}
+		})
+	}
+}
+
+// TestEventUnmarshalDuplicateTimestampKeys covers a document that repeats the
+// timestamp key. The last value that is not null decides the result: a valid
+// one wins over an invalid one before it, and an invalid one fails the
+// decode. A null changes nothing, so it neither hides an error before it nor
+// brings back the timestamp the Event had.
+func TestEventUnmarshalDuplicateTimestampKeys(t *testing.T) {
+	prior := priorTimestamp.Format(time.RFC3339)
+	const decoded = "2024-12-01T08:00:00Z"
+	tests := []struct {
+		name    string
+		in      string
+		wantErr string
+		want    string
+	}{
+		{"null then number", `{"timestamp":null,"timestamp":1733040000}`, "none", decoded},
+		{"number then null", `{"timestamp":1733040000,"timestamp":null}`, "none", decoded},
+		{"malformed string then string", `{"timestamp":"bad","timestamp":"2024-12-01T08:00:00Z"}`, "none", decoded},
+		{"out of range then number", `{"timestamp":1e300,"timestamp":1733040000}`, "none", decoded},
+		{"malformed string then null", `{"timestamp":"bad","timestamp":null}`, "parse", prior},
+		{"malformed string then out of range", `{"timestamp":"bad","timestamp":1e300}`, "other", prior},
+		{"number then malformed string", `{"timestamp":1733040000,"timestamp":"bad"}`, "parse", prior},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := &session.Event{Timestamp: priorTimestamp}
+			err := json.Unmarshal([]byte(tt.in), got)
+			if kind := decodeErrKind(err); kind != tt.wantErr {
+				t.Errorf("Unmarshal() error kind = %q, want %q", kind, tt.wantErr)
+			}
+			if got := got.Timestamp.Format(time.RFC3339); got != tt.want {
+				t.Errorf("Timestamp = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+// decodeCounter counts the times encoding/json decodes a value into it.
+type decodeCounter struct{ calls int }
+
+func (c *decodeCounter) UnmarshalJSON([]byte) error {
+	c.calls++
+	return nil
+}
+
+// TestEventUnmarshalDecodesFieldsOnce covers the cost of a numeric timestamp:
+// the document is decoded in one pass, so each field is decoded once however
+// the timestamp is written. Output comes before the timestamp so that a
+// decoder which started over on reaching a numeric timestamp would decode it
+// twice.
+func TestEventUnmarshalDecodesFieldsOnce(t *testing.T) {
+	counter := &decodeCounter{}
+	got := &session.Event{Output: counter}
+	if err := json.Unmarshal([]byte(`{"output":{},"timestamp":1733040000}`), got); err != nil {
+		t.Fatalf("Unmarshal() failed: %v", err)
+	}
+	if counter.calls != 1 {
+		t.Errorf("output was decoded %d times, want 1", counter.calls)
 	}
 }
 
@@ -504,5 +683,45 @@ func TestEventJSONEncodesRequestedAuthConfigsAsGiven(t *testing.T) {
 	}}
 	if diff := cmp.Diff(want, wire.Actions.RequestedAuthConfigs); diff != "" {
 		t.Errorf("actions.requestedAuthConfigs mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// BenchmarkEventUnmarshalJSON measures decoding one stored event. The keys
+// are in the sorted order json.Marshal gives a map, which is how the Firestore
+// and Vertex AI session services hand a stored event to the decoder, so the
+// timestamp follows the content. The first_key case moves it to the front.
+func BenchmarkEventUnmarshalJSON(b *testing.B) {
+	const (
+		numeric = `"timestamp":1733040000.123456`
+		rfc3339 = `"timestamp":"2024-12-01T08:00:00.123456Z"`
+	)
+	payload := func(textLen int, timestamp string, timestampFirst bool) []byte {
+		before := `"actions":{"stateDelta":{"stage":"drafted"}},"author":"planner",` +
+			`"content":{"parts":[{"text":"` + string(slices.Repeat([]byte("a"), textLen)) + `"}],"role":"model"},` +
+			`"id":"evt-1","invocationId":"inv-1"`
+		after := `"turnComplete":true,"usageMetadata":{"candidatesTokenCount":10,"promptTokenCount":20,"totalTokenCount":30}`
+		if timestampFirst {
+			return []byte("{" + timestamp + "," + before + "," + after + "}")
+		}
+		return []byte("{" + before + "," + timestamp + "," + after + "}")
+	}
+	for _, bm := range []struct {
+		name string
+		in   []byte
+	}{
+		{"numeric_1KiB", payload(1<<10, numeric, false)},
+		{"numeric_16KiB", payload(16<<10, numeric, false)},
+		{"numeric_first_key_1KiB", payload(1<<10, numeric, true)},
+		{"rfc3339_1KiB", payload(1<<10, rfc3339, false)},
+	} {
+		b.Run(bm.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var event session.Event
+				if err := json.Unmarshal(bm.in, &event); err != nil {
+					b.Fatalf("Unmarshal() failed: %v", err)
+				}
+			}
+		})
 	}
 }
