@@ -287,8 +287,8 @@ const (
 // near Cloud Storage's 1024-byte limit can exceed it and start failing. The
 // service rejects, before calling Cloud Storage, a request whose app name,
 // user ID, session ID or filename is empty, is exactly "." or "..", or is not
-// valid UTF-8, and a filename that is "user:" alone. Filenames still cannot
-// contain "/" or "\", as for every [artifact.Service].
+// valid UTF-8, and a filename that is "user:" alone. Filenames cannot
+// contain "/" or "\".
 func New(ctx context.Context, bucketName string, opts ...option.ClientOption) (artifact.Service, error) {
 	return newService(ctx, bucketName, layoutEscaped, opts)
 }
@@ -992,9 +992,8 @@ func decodeFileName(objectName string) (string, bool) {
 	return filename, true
 }
 
-// isFileName reports whether a filename recovered from an object name is one
-// that requests accept, including the filename rules every [artifact.Service]
-// shares, so List never returns a name no other method can use.
+// isFileName reports whether this service accepts a filename recovered from
+// an object name, so List never returns a name no other method can use.
 func isFileName(filename string) bool {
 	req := &artifact.LoadRequest{AppName: "app", UserID: "user", SessionID: "session", FileName: filename}
 	return req.Validate() == nil && validateNames("FileName", filename) == nil
