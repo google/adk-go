@@ -20,18 +20,20 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	oairesponses "github.com/openai/openai-go/v3/responses"
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal"
 
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
 )
 
-func decodeEvent(t *testing.T, body string) oairesponses.ResponseStreamEventUnion {
-	t.Helper()
+func decodeEvent(tb testing.TB, body string) oairesponses.ResponseStreamEventUnion {
+	tb.Helper()
 	var evt oairesponses.ResponseStreamEventUnion
 	if err := json.Unmarshal([]byte(body), &evt); err != nil {
-		t.Fatalf("decodeEvent: %v", err)
+		tb.Fatalf("decodeEvent: %v", err)
 	}
 	return evt
 }
@@ -76,6 +78,48 @@ func TestStreamTranslator_EmptyRefusalDelta(t *testing.T) {
 	}
 	if resp != nil {
 		t.Fatalf("process() response = %+v, want nil", resp)
+	}
+}
+
+// TestStreamTranslator_EmptyDeltas pins that an empty delta yields no part and
+// buffers nothing. TestStreamTranslator_EmptyRefusalDelta covers the refusal
+// delta.
+func TestStreamTranslator_EmptyDeltas(t *testing.T) {
+	tests := []struct {
+		name  string
+		event string
+	}{
+		{
+			name:  "output text",
+			event: `{"type":"response.output_text.delta","delta":""}`,
+		},
+		{
+			name:  "reasoning text",
+			event: `{"type":"response.reasoning_text.delta","delta":""}`,
+		},
+		{
+			name:  "reasoning summary text",
+			event: `{"type":"response.reasoning_summary_text.delta","delta":""}`,
+		},
+		{
+			name:  "function call arguments",
+			event: `{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":""}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newStreamTranslator()
+			resp, err := tr.process(decodeEvent(t, tc.event))
+			if err != nil {
+				t.Fatalf("process() err = %v", err)
+			}
+			if resp != nil {
+				t.Errorf("process() returned a response, want none")
+			}
+			if got := len(tr.functionArgs); got != 0 {
+				t.Errorf("len(functionArgs) = %d, want 0", got)
+			}
+		})
 	}
 }
 
@@ -165,6 +209,82 @@ func TestStreamTranslator_MissingItemID(t *testing.T) {
 	}
 }
 
+// TestStreamTranslator_DirectFields pins that the delta and arguments-done
+// branches read the fields the SDK already decoded onto the event. The event
+// under test is a struct literal, which leaves JSON.raw empty, so a branch
+// that decoded the event a second time through AsResponse*() would find no
+// fields at all.
+func TestStreamTranslator_DirectFields(t *testing.T) {
+	wantCall := &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc_1", Args: map[string]any{"k": "v"}}}
+	tests := []struct {
+		name string
+		// events run in order on one translator. Only the last may yield a
+		// response.
+		events []oairesponses.ResponseStreamEventUnion
+		want   *genai.Part
+	}{
+		{
+			name:   "output text delta",
+			events: []oairesponses.ResponseStreamEventUnion{{Type: responseOutputTextDelta, Delta: "hello"}},
+			want:   &genai.Part{Text: "hello"},
+		},
+		{
+			name:   "refusal delta",
+			events: []oairesponses.ResponseStreamEventUnion{{Type: responseRefusalDelta, Delta: "no"}},
+			want:   &genai.Part{Text: "no"},
+		},
+		{
+			name:   "reasoning text delta",
+			events: []oairesponses.ResponseStreamEventUnion{{Type: responseReasoningTextDelta, Delta: "step"}},
+			want:   &genai.Part{Text: "step", Thought: true},
+		},
+		{
+			name:   "reasoning summary text delta",
+			events: []oairesponses.ResponseStreamEventUnion{{Type: responseReasoningSummaryTextDelta, Delta: "brief"}},
+			want:   &genai.Part{Text: "brief", Thought: true},
+		},
+		{
+			// The done event is decoded and carries no arguments, so the call
+			// can only be built from what the literal delta buffered.
+			name: "function call arguments delta",
+			events: []oairesponses.ResponseStreamEventUnion{
+				{Type: responseFunctionCallArgumentsDelta, ItemID: "fc_1", Delta: `{"k":"v"}`},
+				decodeEvent(t, `{"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":""}`),
+			},
+			want: wantCall,
+		},
+		{
+			// The delta is decoded and buffers other arguments, so the call
+			// matches only if the literal done event's own arguments are used.
+			name: "function call arguments done",
+			events: []oairesponses.ResponseStreamEventUnion{
+				decodeEvent(t, `{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"stale\":true}"}`),
+				{Type: responseFunctionCallArgumentsDone, ItemID: "fc_1", Arguments: `{"k":"v"}`},
+			},
+			want: wantCall,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := newStreamTranslator()
+			var got *genai.GenerateContentResponse
+			for i, evt := range tc.events {
+				resp, err := tr.process(evt)
+				if err != nil {
+					t.Fatalf("process(events[%d]) err = %v", i, err)
+				}
+				if i < len(tc.events)-1 && resp != nil {
+					t.Fatalf("process(events[%d]) returned a response, want none", i)
+				}
+				got = resp
+			}
+			if !cmp.Equal(shared.SinglePartResponse(tc.want), got) {
+				t.Errorf("process() response mismatch (nil=%t)", got == nil)
+			}
+		})
+	}
+}
+
 func TestStreamTranslator_WithAggregator(t *testing.T) {
 	tr := newStreamTranslator()
 	aggregator := llminternal.NewStreamingResponseAggregator()
@@ -243,4 +363,72 @@ func TestStreamTranslator_ResponseFailed_PathsAgree(t *testing.T) {
 			}
 		})
 	}
+}
+
+// BenchmarkStreamTranslator_Process measures translating the events a stream
+// carries most often. The events are decoded once, outside the loop, so each
+// result is the cost of process alone. decode_and_process_output_text_delta
+// adds the SDK's own decode of the event, which a real stream pays for every
+// event, to show how much of that total process accounts for.
+func BenchmarkStreamTranslator_Process(b *testing.B) {
+	const (
+		textDelta         = `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"sequence_number":7,"delta":" world","logprobs":[]}`
+		textDeltaLogprobs = `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"sequence_number":7,"delta":" world","logprobs":[{"token":" world","logprob":-0.01,"top_logprobs":[{"token":" world","logprob":-0.01}]}]}`
+	)
+	for _, bc := range []struct {
+		name  string
+		event string
+	}{
+		{name: "output_text_delta", event: textDelta},
+		{name: "output_text_delta_with_logprobs", event: textDeltaLogprobs},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			tr := newStreamTranslator()
+			evt := decodeEvent(b, bc.event)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := tr.process(evt); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+
+	b.Run("decode_and_process_output_text_delta", func(b *testing.B) {
+		tr := newStreamTranslator()
+		data := []byte(textDelta)
+		b.ReportAllocs()
+		for b.Loop() {
+			var evt oairesponses.ResponseStreamEventUnion
+			if err := json.Unmarshal(data, &evt); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := tr.process(evt); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	// One streamed call: its arguments in eight deltas, then the done event.
+	b.Run("function_call_arguments", func(b *testing.B) {
+		var events []oairesponses.ResponseStreamEventUnion
+		for _, chunk := range []string{`{\"`, `city`, `\":\"`, `Paris`, `\",\"`, `unit`, `\":\"`, `celsius\"}`} {
+			events = append(events, decodeEvent(b, `{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"sequence_number":7,"delta":"`+chunk+`"}`))
+		}
+		events = append(events, decodeEvent(b, `{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":0,"sequence_number":7,"arguments":"{\"city\":\"Paris\",\"unit\":\"celsius\"}"}`))
+		tr := newStreamTranslator()
+		b.ReportAllocs()
+		for b.Loop() {
+			// The done event drops the call's entries. Putting them back is what
+			// response.output_item.added does on a real stream, and it keeps
+			// itemIDFallbacks from growing with every iteration.
+			tr.itemToCallID["fc_1"] = "call_1"
+			tr.itemToName["fc_1"] = "lookup"
+			for _, evt := range events {
+				if _, err := tr.process(evt); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
 }
