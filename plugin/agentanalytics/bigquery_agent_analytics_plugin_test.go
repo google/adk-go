@@ -7978,15 +7978,16 @@ func TestAfterRun_TerminalClockPanicAndResumedRunSafety(t *testing.T) {
 		}
 		tm.mu.Lock()
 		origInv := tm.invocations[invID]
-		// Seed completed entries with a nil sentinel so pruneWaitingLocked panics
-		// after rememberCompletedAtLocked has already unlinked origInv and
-		// published completion for run 1.
+		// Seed completed entries with a nil sentinel at the front of
+		// tm.completionOrder so pruneCompletedLocked panics after
+		// rememberCompletedAtLocked has already unlinked origInv and published
+		// completion for run 1.
 		tm.maxTracked = 1
 		for i := range 64 {
 			cid := fmt.Sprintf("completed-%d", i)
 			tm.completed[cid] = &completedTrace{position: tm.completionOrder.PushBack(cid)}
 		}
-		stalePos := tm.completionOrder.PushBack("stale-nil")
+		stalePos := tm.completionOrder.PushFront("stale-nil")
 		tm.completed["stale-nil"] = nil
 		tm.mu.Unlock()
 

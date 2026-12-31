@@ -6267,6 +6267,11 @@ type traceManager struct {
 	inserts         int
 	logf            func(string, ...any)
 	selfPlugin      weak.Pointer[baseplugin.Plugin]
+	// lateCompleted counts entries in completed with a non-nil late field,
+	// serving as an upper bound on waitsForLateCalls() in pruneWaitingLocked.
+	// Maintained under mu at the .late assignments in rememberCompletedAtLocked
+	// and lateLocked, and in deleteCompletedLocked.
+	lateCompleted int
 
 	// maxTracked, ttl, now and newUUID are fields so that tests can change them.
 	maxTracked int
@@ -6482,7 +6487,7 @@ func (tm *traceManager) lookupInvocationWithUUID(ctx context.Context, id identit
 					return late, true
 				}
 				tm.completionOrder.Remove(completed.position)
-				delete(tm.completed, id.invocationID)
+				tm.deleteCompletedLocked(id.invocationID, completed)
 			}
 			ev, wasEvicted := tm.evicted[id.invocationID]
 			inv = tm.newInvocationTraceWithSpan(sc, tm.traceIDFor(id.invocationID), now)
@@ -6790,6 +6795,9 @@ func (tm *traceManager) rememberCompletedAtLocked(invocationID, runner string, i
 		}
 		if preparedLate != nil {
 			existing.endedModels, existing.endedTools = nil, nil
+			if existing.late == nil {
+				tm.lateCompleted++
+			}
 			existing.late = preparedLate
 		} else {
 			existing.endedModels = nextEndedModels
@@ -6848,9 +6856,9 @@ func (tm *traceManager) pruneCompletedToLimitLocked() {
 	tm.pruneCompletedLocked(limit, func(c *completedTrace) bool { return !c.hasPendingSpans() })
 }
 
-// lateLocked returns the late state of completed, and makes it, with the
-// ended calls that completed holds, if it does not exist yet. tm.mu must be
-// held.
+// lateLocked returns the late state of completed, which must be a non-nil
+// entry in tm.completed, and makes it, with the ended calls that completed
+// holds, if it does not exist yet. tm.mu must be held.
 func (tm *traceManager) lateLocked(completed *completedTrace, sc trace.SpanContext, traceID string, now time.Time) *invocationTrace {
 	if completed.livePending != nil && completed.livePending.Load() == 0 {
 		completed.livePending = nil
@@ -6866,6 +6874,9 @@ func (tm *traceManager) lateLocked(completed *completedTrace, sc trace.SpanConte
 		maps.Copy(late.completedTools, completed.endedTools)
 		completed.endedModels, completed.endedTools = nil, nil
 		completed.late = late
+		// Count late state created here too: rememberCompletedAtLocked reuses
+		// it on handover without re-incrementing.
+		tm.lateCompleted++
 	}
 	return completed.late
 }
@@ -6883,14 +6894,24 @@ func withCalls(calls, more map[string]*spanRecord) map[string]*spanRecord {
 	return calls
 }
 
+// deleteCompletedLocked removes id (whose current map entry is the non-nil c)
+// from tm.completed and decrements lateCompleted when c holds late state.
+// tm.mu must be held.
+func (tm *traceManager) deleteCompletedLocked(id string, c *completedTrace) {
+	if c.late != nil {
+		tm.lateCompleted--
+	}
+	delete(tm.completed, id)
+}
+
 // pruneCompletedLocked drops the least recently active completed runs for
 // which drop reports true until at most limit remain. tm.mu must be held.
 func (tm *traceManager) pruneCompletedLocked(limit int, drop func(*completedTrace) bool) {
 	for candidate := tm.completionOrder.Front(); len(tm.completed) > limit && candidate != nil; {
 		next := candidate.Next()
 		id := candidate.Value.(string)
-		if drop(tm.completed[id]) {
-			delete(tm.completed, id)
+		if c := tm.completed[id]; drop(c) {
+			tm.deleteCompletedLocked(id, c)
 			tm.completionOrder.Remove(candidate)
 		}
 		candidate = next
@@ -6902,7 +6923,7 @@ func (tm *traceManager) pruneCompletedLocked(limit int, drop func(*completedTrac
 // waitsForLateCalls), as long as more than keep of them remain. tm.mu must be
 // held.
 func (tm *traceManager) pruneWaitingLocked(limit, keep int) {
-	if len(tm.completed) <= limit {
+	if len(tm.completed) <= limit || tm.lateCompleted <= keep {
 		return
 	}
 	waiting := 0
@@ -6914,8 +6935,8 @@ func (tm *traceManager) pruneWaitingLocked(limit, keep int) {
 	for candidate := tm.completionOrder.Front(); len(tm.completed) > limit && waiting > keep && candidate != nil; {
 		next := candidate.Next()
 		id := candidate.Value.(string)
-		if tm.completed[id].waitsForLateCalls() {
-			delete(tm.completed, id)
+		if c := tm.completed[id]; c.waitsForLateCalls() {
+			tm.deleteCompletedLocked(id, c)
 			tm.completionOrder.Remove(candidate)
 			waiting--
 		}
