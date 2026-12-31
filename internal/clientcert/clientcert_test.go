@@ -18,21 +18,29 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 
 	"google.golang.org/adk/v2/internal/clientcert/clientcerttest"
 )
 
 // Outside an Isolate child, only the tests that stand in for the auth library
-// turn the certificate on.
+// turn the certificate on, and the benchmarks, which never have the library
+// search.
 func TestMain(m *testing.M) {
 	clientcerttest.PinOff()
 	os.Exit(m.Run())
@@ -71,7 +79,7 @@ func newFakeAuthLibrary(t *testing.T) *fakeAuthLibrary {
 }
 
 // setHome makes dir the home directory gcloud's default path is under.
-func setHome(t *testing.T, dir string) (defaultConfig string) {
+func setHome(t testing.TB, dir string) (defaultConfig string) {
 	t.Helper()
 	t.Setenv("HOME", dir)
 	t.Setenv("APPDATA", "")
@@ -434,6 +442,106 @@ func TestSourceReportsAFailedSearch(t *testing.T) {
 	}
 }
 
+// TestProbeOptions pins the options that keep the auth library from doing
+// work for the client authLibrary discards. Nothing the library returns shows
+// whether it did that work, so the options are read here. The real library
+// takes them in TestAuthLibraryProbeContract.
+func TestProbeOptions(t *testing.T) {
+	opts, again := probeOptions(NoCertificate), probeOptions(NoCertificate)
+	if !opts.DisableTelemetry {
+		t.Error("probeOptions() leaves telemetry on, want it off")
+	}
+	if opts.Logger == nil || opts.Logger != again.Logger || opts.Logger.Handler() != slog.DiscardHandler {
+		t.Error("probeOptions() logger is not one discarding logger for every call")
+	}
+	if opts.BaseRoundTripper != (noopRoundTripper{}) {
+		t.Fatalf("probeOptions() base transport is a %T, want a noopRoundTripper", opts.BaseRoundTripper)
+	}
+
+	// The library never sends a request through the base transport. If one
+	// did arrive, it must not leave the process.
+	for _, tc := range []struct {
+		name string
+		body *closeCounter
+	}{
+		{name: "with a body", body: &closeCounter{}},
+		{name: "without a body"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodPost, "https://probe.invalid", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.body != nil {
+				req.Body = tc.body
+			}
+			if _, err := opts.BaseRoundTripper.RoundTrip(req); !errors.Is(err, errProbeTransport) {
+				t.Errorf("RoundTrip() error = %v, want errProbeTransport", err)
+			}
+			if tc.body != nil && tc.body.closed != 1 {
+				t.Errorf("RoundTrip() closed the request body %d times, want 1", tc.body.closed)
+			}
+		})
+	}
+}
+
+// closeCounter is an empty request body that counts its Close calls.
+type closeCounter struct{ closed int }
+
+func (*closeCounter) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (c *closeCounter) Close() error {
+	c.closed++
+	return nil
+}
+
+// countingMeterProvider counts the meters it is asked for, which is what the
+// auth library's telemetry does for every client it instruments.
+type countingMeterProvider struct {
+	metricnoop.MeterProvider
+	meters atomic.Int32
+}
+
+func (p *countingMeterProvider) Meter(name string, opts ...metric.MeterOption) metric.Meter {
+	p.meters.Add(1)
+	return p.MeterProvider.Meter(name, opts...)
+}
+
+// TestAuthLibraryProbeContract covers the real auth library's own search with
+// the probe's options. authLibrary reads the certificate source back from the
+// options, which the library documents as ignored next to a base transport,
+// so a version that stops writing it back fails here. TestSource covers the
+// same for a certificate the library is handed, and
+// TestSourceWithSecureConnect, the other test of the search, skips where the
+// library takes the home directory from the user database, as it does under
+// -race.
+func TestAuthLibraryProbeContract(t *testing.T) {
+	if !clientcerttest.Isolate(t) {
+		return
+	}
+	// Not restored: the provider otel had before goes on delegating to the
+	// first one set, and the child process ends with this test.
+	meters := &countingMeterProvider{}
+	otel.SetMeterProvider(meters)
+	// Setting a provider hands it the meters asked for earlier.
+	before := meters.meters.Load()
+
+	src, err := authLibrary(nil)
+	if err != nil || src == nil {
+		t.Fatalf("authLibrary(nil) = (non-nil: %v), %v; want the certificate source of the library's search", src != nil, err)
+	}
+	cert, err := src(nil)
+	if err != nil {
+		t.Fatalf("certificate source: %v", err)
+	}
+	if len(cert.Certificate) != 1 || !bytes.Equal(cert.Certificate[0], clientcerttest.HomeCertificate(t)) {
+		t.Error("the source returned a certificate other than the one at gcloud's default path")
+	}
+	if got := meters.meters.Load() - before; got != 0 {
+		t.Errorf("authLibrary(nil) asked the global meter provider for %d meters, want 0", got)
+	}
+}
+
 // TestPlainTransport compares with what the auth library does to its own base
 // transport: see PlainTransport.
 func TestPlainTransport(t *testing.T) {
@@ -472,6 +580,40 @@ func TestPlainTransport(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.ProtoMajor != 2 {
 		t.Errorf("request through PlainTransport() used %s, want HTTP/2", resp.Proto)
+	}
+}
+
+// The benchmarks run the real auth library outside an Isolate child. Neither
+// lets it search: BenchmarkAuthLibrary hands it a certificate, and
+// BenchmarkSource sets no variable and has no certificate config, for which
+// Source returns before it asks the library to search.
+
+func BenchmarkAuthLibrary(b *testing.B) {
+	b.Setenv(envUseClientCert, "true")
+	b.Setenv(envUniverseDomain, "")
+	b.ReportAllocs()
+	for b.Loop() {
+		if src, err := authLibrary(NoCertificate); src == nil || err != nil {
+			b.Fatalf("authLibrary(NoCertificate) = (non-nil: %v), %v; want the certificate it was handed", src != nil, err)
+		}
+	}
+}
+
+func BenchmarkSource(b *testing.B) {
+	// Setenv first, so that the variable is restored when the benchmark ends.
+	b.Setenv(envUseClientCert, "")
+	if err := os.Unsetenv(envUseClientCert); err != nil {
+		b.Fatal(err)
+	}
+	b.Setenv(envGcloudUseClientCert, "")
+	b.Setenv(envCertConfig, "")
+	b.Setenv(envUniverseDomain, "")
+	setHome(b, b.TempDir())
+	b.ReportAllocs()
+	for b.Loop() {
+		if src, err := Source(); src != nil || err != nil {
+			b.Fatalf("Source() = (non-nil: %v), %v; want nil, nil", src != nil, err)
+		}
 	}
 }
 

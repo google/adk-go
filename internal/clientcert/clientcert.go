@@ -19,7 +19,9 @@ package clientcert
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -209,6 +211,42 @@ func defaultConfigPath(goos string) string {
 	return filepath.Join(dir, "gcloud", "certificate_config.json")
 }
 
+var (
+	// discardLogger silences the auth library's internal logger on the probe
+	// client so it skips reading GOOGLE_SDK_GO_LOGGING_LEVEL and allocating a
+	// logger (or an os.Stderr JSON handler) on every call.
+	discardLogger = slog.New(slog.DiscardHandler)
+
+	errProbeTransport = errors.New("clientcert: probe transport does not send requests")
+)
+
+// noopRoundTripper is a zero-sized BaseRoundTripper for authLibrary's discarded
+// probe client. Supplying it prevents httptransport.NewClient from cloning
+// http.DefaultTransport and configuring HTTP/2, avoids reading mutable
+// http.DefaultTransport, and fails closed if a request is ever attempted.
+type noopRoundTripper struct{}
+
+func (noopRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	return nil, errProbeTransport
+}
+
+// probeOptions returns the httptransport.Options used by authLibrary's
+// discarded probe client.
+func probeOptions(given source) httptransport.Options {
+	return httptransport.Options{
+		DisableAuthentication: true,
+		DisableTelemetry:      true,
+		BaseRoundTripper:      noopRoundTripper{},
+		Logger:                discardLogger,
+		// The universe the Google API clients pass, so the answer is theirs.
+		UniverseDomain:     os.Getenv(envUniverseDomain),
+		ClientCertProvider: given,
+	}
+}
+
 // authLibrary returns the certificate source the auth library gives a
 // transport that is handed given: given itself, the source of its own search
 // when given is nil, or nil when its gate is off.
@@ -216,15 +254,14 @@ func defaultConfigPath(goos string) string {
 // It is a variable so that the tests of the rule can stand in for the
 // library, whose own search can run a certificate helper.
 var authLibrary = func(given source) (source, error) {
-	// The library hands out its certificate source only by building a client,
-	// into whose options it writes the source back.
-	opts := &httptransport.Options{
-		DisableAuthentication: true,
-		// The universe the Google API clients pass, so the answer is theirs.
-		UniverseDomain:     os.Getenv(envUniverseDomain),
-		ClientCertProvider: given,
-	}
-	if _, err := httptransport.NewClient(opts); err != nil {
+	// The library keeps GetHTTPTransportConfig in an internal package, so it
+	// hands out its certificate source only by building a client and writing
+	// the source back into opts. In cloud.google.com/go/auth v0.24.5,
+	// httptransport.NewClient still resolves and writes back
+	// opts.ClientCertProvider when BaseRoundTripper is set, despite the
+	// BaseRoundTripper doc comment saying it is ignored.
+	opts := probeOptions(given)
+	if _, err := httptransport.NewClient(&opts); err != nil {
 		return nil, fmt.Errorf("clientcert: load the client certificate source: %w (%s)", err, optOut)
 	}
 	return opts.ClientCertProvider, nil
