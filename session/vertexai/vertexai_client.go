@@ -422,6 +422,15 @@ func eventNeedsRawEvent(event *session.Event) bool {
 		// invocation cannot find the cache the last one created, and creates
 		// another while the first stays on the provider until its TTL runs out.
 		event.CacheMetadata != nil ||
+		// Nor does what the model reports about its reply. Compaction reads
+		// the prompt size back from the stored events.
+		event.UsageMetadata != nil ||
+		event.CitationMetadata != nil ||
+		event.LogprobsResult != nil ||
+		event.AvgLogprobs != 0 ||
+		event.FinishReason != "" ||
+		event.ModelVersion != "" ||
+		event.SessionResumptionHandle != "" ||
 		// PartMetadata on a content part has no column either:
 		// aiplatformpb.Part carries only the part data, the thought flag and
 		// the thought signature. anthropicmodel records the original block

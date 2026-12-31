@@ -34,21 +34,26 @@ func TestSetModelResponse_NonObjectOutputSchema(t *testing.T) {
 	cases := []struct {
 		name     string
 		schema   *genai.Schema
+		rejected map[string]any // arguments of an earlier call, if any
 		args     map[string]any
 		wantText string
 		wantOut  any
 	}{
-		{"array", &genai.Schema{Type: genai.TypeArray, Items: str}, map[string]any{"result": []any{"Paris", "Rome"}}, `["Paris","Rome"]`, []any{"Paris", "Rome"}},
-		{"string", str, map[string]any{"result": "Paris"}, `"Paris"`, "Paris"},
-		{"anyOf", &genai.Schema{AnyOf: []*genai.Schema{obj, str}}, map[string]any{"result": map[string]any{"name": "Paris"}}, `{"name":"Paris"}`, map[string]any{"name": "Paris"}},
-		{"object", obj, map[string]any{"name": "Paris"}, `{"name":"Paris"}`, map[string]any{"name": "Paris"}},
-		{"object with a result property", &genai.Schema{Type: genai.TypeObject, Properties: map[string]*genai.Schema{"result": str}}, map[string]any{"result": "Paris"}, `{"result":"Paris"}`, map[string]any{"result": "Paris"}},
+		{"array", &genai.Schema{Type: genai.TypeArray, Items: str}, nil, map[string]any{"result": []any{"Paris", "Rome"}}, `["Paris","Rome"]`, []any{"Paris", "Rome"}},
+		{"array after a rejected answer", &genai.Schema{Type: genai.TypeArray, Items: str}, map[string]any{"result": "Paris"}, map[string]any{"result": []any{"Paris"}}, `["Paris"]`, []any{"Paris"}},
+		{"string", str, nil, map[string]any{"result": "Paris"}, `"Paris"`, "Paris"},
+		{"anyOf", &genai.Schema{AnyOf: []*genai.Schema{obj, str}}, nil, map[string]any{"result": map[string]any{"name": "Paris"}}, `{"name":"Paris"}`, map[string]any{"name": "Paris"}},
+		{"object", obj, nil, map[string]any{"name": "Paris"}, `{"name":"Paris"}`, map[string]any{"name": "Paris"}},
+		{"object with a result property", &genai.Schema{Type: genai.TypeObject, Properties: map[string]*genai.Schema{"result": str}}, nil, map[string]any{"result": "Paris"}, `{"result":"Paris"}`, map[string]any{"result": "Paris"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			llm := &testutil.MockModel{Responses: []*genai.Content{
-				genai.NewContentFromFunctionCall("set_model_response", tc.args, genai.RoleModel),
-			}}
+			var replies []*genai.Content
+			if tc.rejected != nil {
+				replies = append(replies, genai.NewContentFromFunctionCall("set_model_response", tc.rejected, genai.RoleModel))
+			}
+			replies = append(replies, genai.NewContentFromFunctionCall("set_model_response", tc.args, genai.RoleModel))
+			llm := &testutil.MockModel{Responses: replies}
 			a, err := llmagent.New(llmagent.Config{
 				Name: "tester", Model: llm, OutputSchema: tc.schema, OutputKey: "out",
 				Tools: []tool.Tool{&argsRecordingTool{}},

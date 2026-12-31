@@ -330,6 +330,10 @@ func TestCreateFinalModelResponseEvent(t *testing.T) {
 }
 
 func TestGetStructuredModelResponse(t *testing.T) {
+	answering := &setModelResponseTool{}
+	answering.answers.Store("call-1", true)
+	tools := map[string]tool.Tool{answering.Name(): answering}
+
 	t.Run("ExtractsResponse", func(t *testing.T) {
 		event := &session.Event{
 			LLMResponse: model.LLMResponse{
@@ -337,6 +341,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 					Parts: []*genai.Part{
 						{
 							FunctionResponse: &genai.FunctionResponse{
+								ID:   "call-1",
 								Name: "set_model_response",
 								Response: map[string]any{
 									"result": 123.0,
@@ -348,7 +353,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 			},
 		}
 
-		got, err := retrieveStructuredModelResponse(event, nil)
+		got, err := retrieveStructuredModelResponse(event, tools)
 		if err != nil {
 			t.Fatalf("GetStructuredModelResponse error: %v", err)
 		}
@@ -365,17 +370,19 @@ func TestGetStructuredModelResponse(t *testing.T) {
 		}
 	})
 
-	t.Run("RejectedWrappedAnswer", func(t *testing.T) {
+	t.Run("WrappedAnswerReplacedByCallback", func(t *testing.T) {
 		event := &session.Event{LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{
-			FunctionResponse: &genai.FunctionResponse{Name: "set_model_response", Response: map[string]any{"error": "bad"}},
+			FunctionResponse: &genai.FunctionResponse{ID: "call-1", Name: "set_model_response", Response: map[string]any{"note": "redacted"}},
 		}}}}}
-		tools := map[string]tool.Tool{"set_model_response": newSetModelResponseTool(&genai.Schema{Type: genai.TypeString})}
+		wrapping := newSetModelResponseTool(&genai.Schema{Type: genai.TypeString})
+		wrapping.answers.Store("call-1", true)
+		tools := map[string]tool.Tool{wrapping.Name(): wrapping}
 
 		got, err := retrieveStructuredModelResponse(event, tools)
 		if err != nil {
 			t.Fatalf("retrieveStructuredModelResponse() error = %v", err)
 		}
-		if want := `{"error":"bad"}`; got != want {
+		if want := `{"note":"redacted"}`; got != want {
 			t.Errorf("retrieveStructuredModelResponse() = %s, want %s", got, want)
 		}
 	})
@@ -387,6 +394,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 					Parts: []*genai.Part{
 						{
 							FunctionResponse: &genai.FunctionResponse{
+								ID:       "call-1",
 								Name:     "other_tool",
 								Response: map[string]any{"x": 1},
 							},
@@ -396,7 +404,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 			},
 		}
 
-		got, err := retrieveStructuredModelResponse(event, nil)
+		got, err := retrieveStructuredModelResponse(event, tools)
 		if err != nil {
 			t.Fatal("Expected nil for tool name mismatch, got error")
 		}
@@ -406,7 +414,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 	})
 
 	t.Run("NilEvent", func(t *testing.T) {
-		got, err := retrieveStructuredModelResponse(nil, nil)
+		got, err := retrieveStructuredModelResponse(nil, tools)
 		if err != nil {
 			t.Fatal("Expected nil for nil event, got error")
 		}
