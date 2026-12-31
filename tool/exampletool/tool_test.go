@@ -957,3 +957,74 @@ End few-shot
 		}
 	})
 }
+
+func TestExampleTool_NilGuards(t *testing.T) {
+	t.Run("nil request returns error", func(t *testing.T) {
+		et, err := New(ExampleToolConfig{
+			Examples: []*Example{
+				{
+					Input:  genai.NewContentFromText("input", "user"),
+					Output: []*genai.Content{genai.NewContentFromText("output", "model")},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		for _, uc := range []*genai.Content{
+			nil,
+			genai.NewContentFromText("hello", "user"),
+		} {
+			ctx := &mockToolContext{
+				Context:     t.Context(),
+				userContent: uc,
+			}
+			if err := et.ProcessRequest(ctx, nil); err == nil {
+				t.Fatalf("ProcessRequest(ctx with userContent=%v, nil) error = nil, want non-nil error", uc != nil)
+			}
+		}
+	})
+
+	t.Run("skips nil examples contents and parts", func(t *testing.T) {
+		examples := []*Example{
+			nil,
+			{
+				Input: &genai.Content{
+					Role: "user",
+					Parts: []*genai.Part{
+						nil,
+						{Text: "input1"},
+					},
+				},
+				Output: []*genai.Content{
+					nil,
+					{
+						Role: "model",
+						Parts: []*genai.Part{
+							nil,
+							{Text: "output1"},
+						},
+					},
+				},
+			},
+		}
+		got := buildExamplesSystemInstruction(examples, "gemini-2.5-flash")
+		want := `<EXAMPLES>
+Begin few-shot
+The following are examples of user queries and model responses using the available tools.
+
+EXAMPLE 1:
+Begin example
+[user]
+input1
+[model]
+output1
+End example
+
+End few-shot
+<EXAMPLES>`
+		if got != want {
+			t.Errorf("buildExamplesSystemInstruction() mismatch\ngot:\n%s\n\nwant:\n%s", got, want)
+		}
+	})
+}
