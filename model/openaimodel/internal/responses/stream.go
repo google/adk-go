@@ -59,53 +59,49 @@ func newStreamTranslator() *streamTranslator {
 func (t *streamTranslator) process(evt oairesponses.ResponseStreamEventUnion) (*genai.GenerateContentResponse, error) {
 	// We process each incoming OpenAI streaming event and convert it into a
 	// generic genai.GenerateContentResponse.
+	// Delta and argument-done cases read fields off evt directly rather than
+	// calling AsResponse*(), which re-unmarshals evt.JSON.raw on every event.
 	switch evt.Type {
 	case responseOutputTextDelta:
-		delta := evt.AsResponseOutputTextDelta()
-		if delta.Delta == "" {
+		if evt.Delta == "" {
 			return nil, nil
 		}
 		// For text deltas, we create a response with a single text part.
-		return shared.SinglePartResponse(&genai.Part{Text: delta.Delta}), nil
+		return shared.SinglePartResponse(&genai.Part{Text: evt.Delta}), nil
 	case responseRefusalDelta:
-		delta := evt.AsResponseRefusalDelta()
-		if delta.Delta == "" {
+		if evt.Delta == "" {
 			return nil, nil
 		}
 		// Blocking responses expose refusals as text, so streaming does the same.
-		return shared.SinglePartResponse(&genai.Part{Text: delta.Delta}), nil
+		return shared.SinglePartResponse(&genai.Part{Text: evt.Delta}), nil
 	case responseReasoningTextDelta:
-		delta := evt.AsResponseReasoningTextDelta()
-		if delta.Delta == "" {
+		if evt.Delta == "" {
 			return nil, nil
 		}
 		// Reasoning text deltas are treated as thought parts.
-		return shared.SinglePartResponse(&genai.Part{Text: delta.Delta, Thought: true}), nil
+		return shared.SinglePartResponse(&genai.Part{Text: evt.Delta, Thought: true}), nil
 	case responseReasoningSummaryTextDelta:
-		delta := evt.AsResponseReasoningSummaryTextDelta()
-		if delta.Delta == "" {
+		if evt.Delta == "" {
 			return nil, nil
 		}
 		// Reasoning summary deltas are also treated as thought parts.
-		return shared.SinglePartResponse(&genai.Part{Text: delta.Delta, Thought: true}), nil
+		return shared.SinglePartResponse(&genai.Part{Text: evt.Delta, Thought: true}), nil
 	case responseFunctionCallArgumentsDelta:
-		delta := evt.AsResponseFunctionCallArgumentsDelta()
-		if delta.ItemID == "" {
+		if evt.ItemID == "" {
 			return nil, errFunctionCallMissingItemID
 		}
-		if delta.Delta != "" {
+		if evt.Delta != "" {
 			// We buffer function call arguments as they stream in, identified by ItemID.
-			buf := t.buffer(delta.ItemID)
-			buf.WriteString(delta.Delta)
+			buf := t.buffer(evt.ItemID)
+			buf.WriteString(evt.Delta)
 		}
 		return nil, nil
 	case responseFunctionCallArgumentsDone:
-		done := evt.AsResponseFunctionCallArgumentsDone()
-		if done.ItemID == "" {
+		if evt.ItemID == "" {
 			return nil, errFunctionCallMissingItemID
 		}
 		// When function call arguments are complete, we emit the full function call.
-		part, err := t.emitFunctionCall(done)
+		part, err := t.emitFunctionCall(evt.ItemID, evt.Arguments)
 		if err != nil {
 			return nil, err
 		}
@@ -164,25 +160,25 @@ func (t *streamTranslator) buffer(id string) *strings.Builder {
 // We construct a genai.Part with a genai.FunctionCall by retrieving the complete,
 // buffered function arguments (either from the done event or our functionArgs map)
 // and unmarshaling them from JSON. Finally, we clean up the buffered arguments.
-func (t *streamTranslator) emitFunctionCall(done oairesponses.ResponseFunctionCallArgumentsDoneEvent) (*genai.Part, error) {
-	payload := done.Arguments
+func (t *streamTranslator) emitFunctionCall(itemID, arguments string) (*genai.Part, error) {
+	payload := arguments
 	if payload == "" {
-		if b, ok := t.functionArgs[done.ItemID]; ok {
+		if b, ok := t.functionArgs[itemID]; ok {
 			payload = b.String()
 		}
 	}
-	delete(t.functionArgs, done.ItemID)
+	delete(t.functionArgs, itemID)
 
-	callID, hasCallID := t.itemToCallID[done.ItemID]
+	callID, hasCallID := t.itemToCallID[itemID]
 	if !hasCallID {
-		callID = done.ItemID
+		callID = itemID
 	}
-	delete(t.itemToCallID, done.ItemID)
+	delete(t.itemToCallID, itemID)
 
 	// The done event carries no name of its own: it arrived on the
 	// function_call item of the earlier response.output_item.added event.
-	name := t.itemToName[done.ItemID]
-	delete(t.itemToName, done.ItemID)
+	name := t.itemToName[itemID]
+	delete(t.itemToName, itemID)
 
 	if payload == "" {
 		payload = "{}"
