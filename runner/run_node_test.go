@@ -18,12 +18,16 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"google.golang.org/genai"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -34,6 +38,7 @@ import (
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/database"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/workflow"
@@ -1093,6 +1098,280 @@ func TestRunner_PluginSharedReplacementIsNotModified(t *testing.T) {
 	}
 	if shared.Actions.Compaction != planted {
 		t.Errorf("shared replacement Actions.Compaction = %p, want the planted record %p", shared.Actions.Compaction, planted)
+	}
+}
+
+// TestRunner_PluginReplacementKeepsPartial checks that a replacement for a
+// streamed chunk stays partial, so it is not stored next to the full reply.
+func TestRunner_PluginReplacementKeepsPartial(t *testing.T) {
+	reply := func(id, text string, partial bool) *session.Event {
+		return &session.Event{
+			ID:          id,
+			Author:      "custom",
+			LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(text, genai.RoleModel), Partial: partial},
+		}
+	}
+	root, err := agent.New(agent.Config{
+		Name: "custom",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for _, ev := range []*session.Event{
+					reply("stream-1", "my ", true), reply("stream-1", "secret", true), reply("stream-1", "my secret", false),
+				} {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	sequential, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{Name: "seq_root", SubAgents: []agent.Agent{root}},
+	})
+	if err != nil {
+		t.Fatalf("sequentialagent.New() error = %v", err)
+	}
+	llmRoot, err := llmagent.New(llmagent.Config{
+		Name: "llm_root",
+		Model: &scriptedModel{responses: []*genai.Content{{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
+				ID: "transfer-1", Name: "transfer_to_agent", Args: map[string]any{"agent_name": "custom"},
+			}}},
+		}}},
+		SubAgents: []agent.Agent{root},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+
+	type chunk struct {
+		Text    string
+		Partial bool
+	}
+	tests := []struct {
+		name string
+		root agent.Agent
+		// replacementID is the ID the plugin sets on every replacement.
+		replacementID string
+		// replacementPartial is what the plugin sets on every replacement.
+		replacementPartial bool
+		wantStreamed       []chunk
+		wantStored         []chunk
+	}{
+		{
+			name:         "sequential agent root",
+			root:         sequential,
+			wantStreamed: []chunk{{"MY ", true}, {"SECRET", true}, {"MY SECRET", false}},
+			wantStored:   []chunk{{"MY SECRET", false}},
+		},
+		{
+			name:         "llm agent root",
+			root:         llmRoot,
+			wantStreamed: []chunk{{"MY ", true}, {"SECRET", true}, {"MY SECRET", false}},
+			wantStored:   []chunk{{"MY SECRET", false}},
+		},
+		{
+			name:          "replacement has an ID of its own",
+			root:          sequential,
+			replacementID: "plugin-1",
+			wantStreamed:  []chunk{{"MY ", true}, {"SECRET", true}, {"MY SECRET", false}},
+			wantStored:    []chunk{{"MY SECRET", false}},
+		},
+		{
+			name:               "plugin marks the full reply partial",
+			root:               sequential,
+			replacementPartial: true,
+			wantStreamed:       []chunk{{"MY ", true}, {"SECRET", true}, {"MY SECRET", true}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc := session.InMemoryService()
+			newNodeTestSession(t, ctx, svc)
+			p, err := plugin.New(plugin.Config{
+				Name: "upper",
+				OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
+					if ev.Author != "custom" {
+						return nil, nil
+					}
+					return reply(tt.replacementID, strings.ToUpper(ev.Content.Parts[0].Text), tt.replacementPartial), nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("plugin.New() error = %v", err)
+			}
+			r, err := runner.New(runner.Config{
+				AppName:        nodeTestApp,
+				Agent:          tt.root,
+				SessionService: svc,
+				PluginConfig:   runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+			})
+			if err != nil {
+				t.Fatalf("runner.New() error = %v", err)
+			}
+
+			var streamed, stored []chunk
+			for ev, err := range r.Run(ctx, nodeTestUser, nodeTestSession, userText("go"), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+				if ev.Author == "custom" {
+					streamed = append(streamed, chunk{ev.Content.Parts[0].Text, ev.Partial})
+				}
+			}
+			got, err := svc.Get(ctx, &session.GetRequest{AppName: nodeTestApp, UserID: nodeTestUser, SessionID: nodeTestSession})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			for ev := range got.Session.Events().All() {
+				if ev.Author == "custom" {
+					stored = append(stored, chunk{ev.Content.Parts[0].Text, ev.Partial})
+				}
+			}
+			if !slices.Equal(tt.wantStreamed, streamed) {
+				t.Errorf("streamed = %v, want %v", streamed, tt.wantStreamed)
+			}
+			if !slices.Equal(tt.wantStored, stored) {
+				t.Errorf("stored = %v, want %v", stored, tt.wantStored)
+			}
+		})
+	}
+}
+
+// TestRunner_PluginFinalizesChunk checks that a plugin can replace a streamed
+// chunk with a final event by copying it, and that the reply sharing the
+// chunk's ID is still stored.
+func TestRunner_PluginFinalizesChunk(t *testing.T) {
+	const streamID = "stream-1"
+	custom, err := agent.New(agent.Config{
+		Name: "custom",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for _, chunk := range []struct {
+					text    string
+					partial bool
+				}{{"my ", true}, {"secret", true}, {" key", true}, {"my secret key", false}} {
+					ev := &session.Event{
+						ID:          streamID,
+						Author:      "custom",
+						LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(chunk.text, genai.RoleModel), Partial: chunk.partial},
+					}
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	root, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{Name: "seq_root", SubAgents: []agent.Agent{custom}},
+	})
+	if err != nil {
+		t.Fatalf("sequentialagent.New() error = %v", err)
+	}
+
+	blocked := false
+	guard, err := plugin.New(plugin.Config{
+		Name: "guard",
+		OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
+			if ev.Author != "custom" {
+				return nil, nil
+			}
+			out := *ev
+			switch {
+			case blocked:
+				out.Content = genai.NewContentFromText("", genai.RoleModel)
+			case strings.Contains(ev.Content.Parts[0].Text, "secret"):
+				blocked = true
+				out.Content = genai.NewContentFromText("blocked", genai.RoleModel)
+				out.Partial = false
+			}
+			return &out, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("plugin.New() error = %v", err)
+	}
+
+	ctx := t.Context()
+	// The database service rejects a second event with the same ID.
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "session.db")),
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("gorm.Open() error = %v", err)
+	}
+	// Close the database before TempDir cleanup: Windows cannot remove an open file.
+	t.Cleanup(func() {
+		sqlDB, err := db.DB()
+		if err != nil {
+			t.Errorf("db.DB() error = %v", err)
+			return
+		}
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("sqlDB.Close() error = %v", err)
+		}
+	})
+	svc, err := database.NewSessionServiceFromDB(db)
+	if err != nil {
+		t.Fatalf("NewSessionServiceFromDB() error = %v", err)
+	}
+	if err := database.AutoMigrate(svc); err != nil {
+		t.Fatalf("AutoMigrate() error = %v", err)
+	}
+	newNodeTestSession(t, ctx, svc)
+	r, err := runner.New(runner.Config{
+		AppName:        nodeTestApp,
+		Agent:          root,
+		SessionService: svc,
+		PluginConfig:   runner.PluginConfig{Plugins: []*plugin.Plugin{guard}},
+	})
+	if err != nil {
+		t.Fatalf("runner.New() error = %v", err)
+	}
+
+	type chunk struct {
+		Text    string
+		Partial bool
+	}
+	var streamed, stored []chunk
+	for ev, err := range r.Run(ctx, nodeTestUser, nodeTestSession, userText("go"), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if ev.Author == "custom" {
+			streamed = append(streamed, chunk{ev.Content.Parts[0].Text, ev.Partial})
+			if ev.Partial && ev.ID != streamID {
+				t.Errorf("partial chunk ID = %q, want %q", ev.ID, streamID)
+			}
+		}
+	}
+	got, err := svc.Get(ctx, &session.GetRequest{AppName: nodeTestApp, UserID: nodeTestUser, SessionID: nodeTestSession})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	for ev := range got.Session.Events().All() {
+		if ev.Author != "custom" {
+			continue
+		}
+		text := ev.Content.Parts[0].Text
+		stored = append(stored, chunk{text, ev.Partial})
+		if text == "blocked" && (ev.ID == "" || ev.ID == streamID) {
+			t.Errorf("finalized chunk ID = %q, want a new one", ev.ID)
+		}
+	}
+	if want := []chunk{{"my ", true}, {"blocked", false}, {"", true}, {"", false}}; !slices.Equal(want, streamed) {
+		t.Errorf("streamed = %v, want %v", streamed, want)
+	}
+	if want := []chunk{{"blocked", false}, {"", false}}; !slices.Equal(want, stored) {
+		t.Errorf("stored = %v, want %v", stored, want)
 	}
 }
 

@@ -221,7 +221,7 @@ func (r *Runner) runNode(
 				}
 				continue
 			}
-			event = fromPlugin(event, modifiedEvent, record)
+			event = fromPlugin(ictx, event, modifiedEvent, record)
 			stampTimestamp(ictx, event) // a plugin may have rewritten the event in place
 		}
 
