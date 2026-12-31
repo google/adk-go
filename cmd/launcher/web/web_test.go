@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -120,6 +121,84 @@ func TestH2CFlag(t *testing.T) {
 			}
 			if got := resp.Header.Get("X-Request-Protocol"); got != "HTTP/2.0" {
 				t.Errorf("handler request protocol = %q, want %q", got, "HTTP/2.0")
+			}
+		})
+	}
+}
+
+// TestH2CStalledPrefaceTimesOut pins the regression guard for #1224
+// (CVE-2026-56853 / golang/go#80205, fixed in Go 1.26.6): with --h2c enabled,
+// connections that stall before completing the HTTP/2 client preface or an
+// HTTP/1.1 request line must still be reaped by --read-timeout.
+func TestH2CStalledPrefaceTimesOut(t *testing.T) {
+	launcher := NewLauncher().(*webLauncher)
+	if _, err := launcher.Parse([]string{"--h2c", "--read-timeout=150ms"}); err != nil {
+		t.Fatalf("Parse() failed: %v", err)
+	}
+
+	srv := launcher.buildHTTPServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() failed: %v", err)
+	}
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- srv.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		if err := srv.Close(); err != nil {
+			t.Errorf("server Close() failed: %v", err)
+		}
+		if err := <-serveErr; err != http.ErrServerClosed {
+			t.Errorf("server Serve() error = %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+
+	addr := listener.Addr().String()
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "0 bytes (silent)", payload: ""},
+		{name: "13 bytes (partial preface)", payload: "PRI * HTTP/2."},
+		{name: "14 bytes (preface prefix)", payload: "PRI * HTTP/2.0"},
+		{name: "partial HTTP/1.1 request line", payload: "GET / HT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			conn, err := net.DialTimeout("tcp", addr, time.Second)
+			if err != nil {
+				t.Fatalf("net.DialTimeout() failed: %v", err)
+			}
+			defer func() {
+				if closeErr := conn.Close(); closeErr != nil {
+					t.Errorf("conn.Close() failed: %v", closeErr)
+				}
+			}()
+
+			if tc.payload != "" {
+				if _, err := io.WriteString(conn, tc.payload); err != nil {
+					t.Fatalf("WriteString(%q) failed: %v", tc.payload, err)
+				}
+			}
+
+			// Allow generous headroom over the 150ms read timeout so loaded CI
+			// runners do not flake; a vulnerable toolchain stalls indefinitely.
+			const waitLimit = 2 * time.Second
+			if err := conn.SetReadDeadline(time.Now().Add(waitLimit)); err != nil {
+				t.Fatalf("SetReadDeadline() failed: %v", err)
+			}
+
+			var buf [1]byte
+			n, err := conn.Read(buf[:])
+			if err == nil {
+				t.Fatalf("Read() unexpectedly succeeded with %d byte(s), want server close", n)
+			}
+			if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+				t.Fatalf("connection was still open after %v (err = %v), want server to reap it on --read-timeout", waitLimit, err)
 			}
 		})
 	}
