@@ -1624,12 +1624,16 @@ func truncateString(s string, maxLength int) (string, bool) {
 	// Invalid UTF-8 is replaced whatever the length of s, so that it never
 	// reaches a BigQuery string column or a JSON document.
 	s = strings.ToValidUTF8(s, "\uFFFD")
-	if maxLength < 0 {
+	if maxLength < 0 || len(s) <= maxLength {
 		return s, false
 	}
-	r := []rune(s)
-	if len(r) <= maxLength {
-		return s, false
+	n := 0
+	for i := range s {
+		if n == maxLength {
+			// truncationSuffix is non-empty, so concatenation does not retain s.
+			return s[:i] + truncationSuffix, true
+		}
+		n++
 	}
-	return string(r[:maxLength]) + truncationSuffix, true
+	return s, false
 }
