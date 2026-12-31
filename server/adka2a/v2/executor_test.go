@@ -34,12 +34,15 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 )
 
 // No testQueue needed anymore.
@@ -679,6 +682,73 @@ func TestExecutor_Cancel_AfterEvent(t *testing.T) {
 		t.Log("Agent successfully unblocked")
 	case <-time.After(1 * time.Second):
 		t.Fatal("Agent did not unblock")
+	}
+}
+
+// The model can start two long running calls one after the other. The task then
+// waits for both answers in one message, and that message completes it.
+func TestExecutor_AnswersCallsFromTwoModelTurns(t *testing.T) {
+	startReport, err := functiontool.New(functiontool.Config{
+		Name: "start_report", Description: "Starts a report.", IsLongRunning: true,
+	}, func(agent.Context, struct{}) (map[string]any, error) {
+		return map[string]any{"status": "pending"}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New() error = %v", err)
+	}
+	reports, err := llmagent.New(llmagent.Config{
+		Name: "reports",
+		Model: &testutil.MockModel{Responses: []*genai.Content{
+			genai.NewContentFromFunctionCall("start_report", nil, genai.RoleModel),
+			genai.NewContentFromFunctionCall("start_report", nil, genai.RoleModel),
+			genai.NewContentFromText("Both reports have started.", genai.RoleModel),
+			genai.NewContentFromText("Both reports are ready.", genai.RoleModel),
+		}},
+		Tools: []tool.Tool{startReport},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	handler := a2asrv.NewHandler(NewExecutor(ExecutorConfig{
+		RunnerConfig: runner.Config{AppName: "app", Agent: reports, SessionService: session.InMemoryService()},
+	}))
+	send := func(msg *a2a.Message) *a2a.Task {
+		t.Helper()
+		res, err := handler.SendMessage(t.Context(), &a2a.SendMessageRequest{Message: msg})
+		if err != nil {
+			t.Fatalf("SendMessage() error = %v", err)
+		}
+		task, ok := res.(*a2a.Task)
+		if !ok {
+			t.Fatalf("SendMessage() = %T, want *a2a.Task", res)
+		}
+		return task
+	}
+
+	task := send(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Start the sales and stock reports.")))
+	if task.Status.Message == nil {
+		t.Fatalf("task status = %+v, want a message with the calls", task.Status)
+	}
+	waiting, err := ToGenAIParts(task.Status.Message.Parts)
+	if err != nil {
+		t.Fatalf("ToGenAIParts() error = %v", err)
+	}
+	var answers []*genai.Part
+	for _, p := range waiting {
+		if fc := p.FunctionCall; fc != nil {
+			answers = append(answers, &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: fc.ID, Name: fc.Name, Response: map[string]any{"status": "done"}}})
+		}
+	}
+	if len(answers) != 2 {
+		t.Fatalf("the task waits for %d calls, want 2", len(answers))
+	}
+	parts, err := ToA2AParts(answers, nil)
+	if err != nil {
+		t.Fatalf("ToA2AParts() error = %v", err)
+	}
+	task = send(a2a.NewMessageForTask(a2a.MessageRoleUser, task, parts...))
+	if task.Status.State != a2a.TaskStateCompleted {
+		t.Errorf("task state after the answers = %v, want %v", task.Status.State, a2a.TaskStateCompleted)
 	}
 }
 

@@ -458,8 +458,8 @@ func dropOrphanedFunctionCalls(events []*session.Event) []*session.Event {
 	return result
 }
 
-// rearrangeEventsForLatestFunctionResponse merges responses to the latest event's
-// matching call while preserving unrelated tool events and orphanRemnants.
+// rearrangeEventsForLatestFunctionResponse merges responses to the last call event that
+// the latest event answers, preserving unrelated tool events and orphanRemnants.
 // Retaining orphanRemnants is an exception for content left by orphan pruning;
 // other intervening non-tool events, including ordinary user and model text,
 // are still dropped.
@@ -495,7 +495,6 @@ func rearrangeEventsForLatestFunctionResponse(events []*session.Event, orphanRem
 	}
 
 	functionCallEventIdx := -1
-	var allCallIDsFromMatchingEvent map[string]struct{}
 
 SearchLoop: // A label to allow breaking out of the nested loop
 	for idx := len(events) - 2; idx >= 0; idx-- {
@@ -508,26 +507,11 @@ SearchLoop: // A label to allow breaking out of the nested loop
 					// Match found. This is the event we're looking for.
 					functionCallEventIdx = idx
 
-					// Create a new set of all call IDs from this specific event
-					allCallIDsFromMatchingEvent = make(map[string]struct{})
-					for _, c := range calls {
-						allCallIDsFromMatchingEvent[c.ID] = struct{}{}
-					}
-
-					// Validation check
-					// last response event should only contain the responses for the
-					// function calls in the same function call event
-					for respID := range responseIDs {
-						if _, exists := allCallIDsFromMatchingEvent[respID]; !exists {
-							return nil, fmt.Errorf(
-								"validation failed: last response event has IDs not in the matching call event. Call IDs: %v, Response IDs: %v",
-								allCallIDsFromMatchingEvent, responseIDs,
-							)
-						}
-					}
-
 					// Update the tracked IDs to be ALL IDs from the call event
-					responseIDs = allCallIDsFromMatchingEvent
+					responseIDs = make(map[string]struct{})
+					for _, c := range calls {
+						responseIDs[c.ID] = struct{}{}
+					}
 
 					// Exit the search loop
 					break SearchLoop
@@ -541,6 +525,17 @@ SearchLoop: // A label to allow breaking out of the nested loop
 			"no function call event found for function responses ids: %v",
 			responseIDs,
 		)
+	}
+
+	// The last response event may also answer calls from earlier events:
+	// rearrangeEventsForFunctionResponsesInHistory gives each call its own
+	// responses. On this path, a response whose call the agent does not see is
+	// still an error, while adk-python drops it; #2204 tracks that difference.
+	owners := functionResponseOwners(events)
+	for _, res := range lastResponses {
+		if _, found := owners[idInEvent{res.ID, len(events) - 1}]; !found {
+			return nil, fmt.Errorf("validation failed: last response event answers call %q, which the agent does not see", res.ID)
+		}
 	}
 
 	// When a later call uses one of these IDs again, only the order of the events
@@ -575,19 +570,25 @@ SearchLoop: // A label to allow breaking out of the nested loop
 			continue
 		}
 
-		// Check if this event contains any response relevant to our call.
-		isRelated := false
-		for _, res := range responses {
-			if _, exists := responseIDs[res.ID]; exists {
-				isRelated = true
-				break
+		// Merge only the responses relevant to our call. The others stay in
+		// place: at the end, they would replace newer responses.
+		staysInPlace := func(part *genai.Part) bool {
+			if part == nil || part.FunctionResponse == nil {
+				return false
 			}
+			_, isRelated := responseIDs[part.FunctionResponse.ID]
+			return !isRelated || reusedLater
 		}
-
-		if isRelated && !reusedLater {
+		others := filterParts(event, staysInPlace)
+		switch len(others.Content.Parts) {
+		case 0:
 			responseEventsToMerge = append(responseEventsToMerge, event)
-		} else {
+		case len(responses):
 			resultEvents = append(resultEvents, event)
+		default:
+			related := filterParts(event, func(part *genai.Part) bool { return !staysInPlace(part) })
+			responseEventsToMerge = append(responseEventsToMerge, related)
+			resultEvents = append(resultEvents, others)
 		}
 	}
 
@@ -715,12 +716,13 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 			//
 			// This branch does reach the tail routing below, on well-formed
 			// input. It needs one call event whose siblings are answered by two
-			// different response events, plus pass 1 leaving the history alone:
+			// different response events, plus pass 1 not merging those two:
 			// rearrangeEventsForLatestFunctionResponse returns early when the
 			// event before the last one carries any call the last event
-			// answers, so it merges nothing. CALL(c1,c2) | RESP(c2) | CALL(c3)
-			// | RESP(c1,c3) does both, and CALL(c1,c2) merges here and then
-			// moves to the tail.
+			// answers, and otherwise merges the responses of one call event
+			// only. CALL(c1,c2) | RESP(c2) | CALL(c3) | RESP(c1,c3) meets both
+			// conditions, and CALL(c1,c2) merges here and then moves to the
+			// tail.
 			//
 			// Collect and sort the indices to process events in order.
 			sortedIndices := slices.Sorted(maps.Keys(responseEventIndicesSet))
