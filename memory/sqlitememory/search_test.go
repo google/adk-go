@@ -207,6 +207,47 @@ func TestSearchMemoryLikeWildcardsAndDefaultLimit(t *testing.T) {
 	}
 }
 
+// SQLite rejects an expression nested more than 1,000 levels deep by default,
+// so the query has more words than that.
+func TestSearchMemoryLongSubstringQuery(t *testing.T) {
+	const words = 2_000
+	for _, tc := range []struct {
+		name, fts, extra string
+	}{
+		{name: "FTS off", fts: "off"},
+		{name: "unspaced script with FTS on", fts: "on", extra: "乌龙"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStore(t, Config{DB: openDB(t, filepath.Join(t.TempDir(), "memory.db")), FTS: tc.fts})
+			best := textEvent("best", fmt.Sprintf("word0 word%d", words-1))
+			best.Timestamp = time.Unix(1, 0)
+			older := textEvent("older", "word0")
+			older.Timestamp = time.Unix(2, 0)
+			newer := textEvent("newer", "word0")
+			newer.Timestamp = time.Unix(3, 0)
+			none := textEvent("none", "unrelated")
+			none.Timestamp = time.Unix(4, 0)
+			addEvents(t, s, &memory.AddEventsRequest{
+				AppName: "app", UserID: "user", Events: []*session.Event{older, best, none, newer},
+			})
+
+			var query strings.Builder
+			for i := range words {
+				fmt.Fprintf(&query, "word%d ", i)
+			}
+			query.WriteString(tc.extra)
+
+			var got []any
+			for _, entry := range searchEntries(t, s, query.String()) {
+				got = append(got, entry.CustomMetadata["event_id"])
+			}
+			if diff := cmp.Diff([]any{"best", "newer", "older"}, got); diff != "" {
+				t.Errorf("event IDs by matching words, then newest first (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestSearchMemoryAutoFallsBackWithoutFTS5(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "memory.db")
 	db := sql.OpenDB(noFTS5Connector{sqlite: openDB(t, path).Driver(), path: path})

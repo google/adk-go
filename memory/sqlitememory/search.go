@@ -130,7 +130,18 @@ func likeSearch(tokens []string, args []any) (string, []any) {
 	return `
 SELECT id, session_id, event_id, author, timestamp, content_json
 FROM memory_events
-WHERE app_name = ? AND user_id = ? AND (` + match + strings.Repeat(" OR "+match, len(tokens)-1) + `)
-ORDER BY (` + score + strings.Repeat(" + "+score, len(tokens)-1) + `) DESC, timestamp DESC
+WHERE app_name = ? AND user_id = ? AND ` + repeatNested(match, " OR ", len(tokens)) + `
+ORDER BY ` + repeatNested(score, " + ", len(tokens)) + ` DESC, timestamp DESC
 LIMIT ?`, args
+}
+
+// repeatNested joins n copies of an SQL expression with an associative
+// operator, grouping them in halves: (a + b) + (c + d). A query can be a whole
+// user message, and SQLite rejects an expression nested more than 1,000 levels
+// deep by default. A flat a + b + c + d nests one level per copy.
+func repeatNested(expr, op string, n int) string {
+	if n == 1 {
+		return expr
+	}
+	return "(" + repeatNested(expr, op, n/2) + op + repeatNested(expr, op, n-n/2) + ")"
 }
