@@ -85,6 +85,9 @@ func (s exampleTool) Description() string {
 
 // ProcessRequest adds the exampleTool examples to the LLM request.
 func (s exampleTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
+	if req == nil {
+		return errors.New("exampletool: llm request is nil")
+	}
 	userContent := ctx.UserContent()
 	if userContent == nil {
 		return nil
@@ -238,11 +241,19 @@ func buildExamplesSystemInstruction(examples []*Example, model string) string {
 	// that names no model, take plain fences; the tool_code and tool_outputs
 	// fences are for other models.
 	isGemini := model == "" || strings.Contains(model, "gemini-")
-	for exampleNum, example := range examples {
-		fmt.Fprintf(&sb, exampleStart, exampleNum+1)
+	exampleNum := 0
+	for _, example := range examples {
+		if example == nil {
+			continue
+		}
+		exampleNum++
+		fmt.Fprintf(&sb, exampleStart, exampleNum)
 		sb.WriteString(userPrefix)
 		if example.Input != nil && len(example.Input.Parts) > 0 {
 			for _, part := range example.Input.Parts {
+				if part == nil {
+					continue
+				}
 				if part.Text != "" {
 					safeText := strings.ReplaceAll(part.Text, "End few-shot", "[PROTECTED]")
 					sb.WriteString(safeText)
@@ -252,6 +263,9 @@ func buildExamplesSystemInstruction(examples []*Example, model string) string {
 		}
 		previousRole := ""
 		for _, content := range example.Output {
+			if content == nil {
+				continue
+			}
 			var role string
 			if content.Role == "model" {
 				role = modelPrefix
@@ -263,6 +277,9 @@ func buildExamplesSystemInstruction(examples []*Example, model string) string {
 			}
 			previousRole = role
 			for _, part := range content.Parts {
+				if part == nil {
+					continue
+				}
 				if part.FunctionCall != nil {
 					args := []string{}
 					// Sorted, because map order would make the instruction differ
