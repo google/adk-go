@@ -85,3 +85,63 @@ func TestLocalSessionEventsConcurrentAppend(t *testing.T) {
 		t.Errorf("final event count = %d, want %d", got, count)
 	}
 }
+
+func TestLocalSessionState_NilMapSet(t *testing.T) {
+	s := &localSession{}
+	st := s.State()
+	if err := st.Set("k", "v"); err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		st   session.State
+	}{
+		{name: "same handle", st: st},
+		{name: "fresh handle", st: s.State()},
+	} {
+		got, err := tc.st.Get("k")
+		if err != nil {
+			t.Fatalf("%s Get(k) error = %v", tc.name, err)
+		}
+		if got != "v" {
+			t.Errorf("%s Get(k) = %v, want %q", tc.name, got, "v")
+		}
+	}
+}
+
+func TestLocalSessionState_SeesMapInitializedLater(t *testing.T) {
+	s := &localSession{}
+	st := s.State()
+	if err := s.appendEvent(&session.Event{Actions: session.EventActions{StateDelta: map[string]any{"k": "v"}}}); err != nil {
+		t.Fatalf("appendEvent() error = %v", err)
+	}
+	got, err := st.Get("k")
+	if err != nil {
+		t.Fatalf("Get(k) error = %v", err)
+	}
+	if got != "v" {
+		t.Errorf("Get(k) = %v, want %q", got, "v")
+	}
+}
+
+func TestLocalSessionState_ConcurrentStateAndAppend(t *testing.T) {
+	// Loop across fresh zero-value sessions so appendEvent repeatedly replaces
+	// a nil s.state map header concurrently with State().
+	for range 100 {
+		s := &localSession{}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			if err := s.appendEvent(&session.Event{Actions: session.EventActions{StateDelta: map[string]any{"k": "v"}}}); err != nil {
+				t.Errorf("appendEvent() error = %v", err)
+			}
+		})
+		close(start)
+		st := s.State()
+		_, _ = st.Get("k")
+		for range st.All() {
+		}
+		wg.Wait()
+	}
+}

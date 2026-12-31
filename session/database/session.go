@@ -55,10 +55,7 @@ func (s *localSession) UserID() string {
 }
 
 func (s *localSession) State() session.State {
-	return &state{
-		mu:    &s.mu,
-		state: s.state,
-	}
+	return &state{sess: s}
 }
 
 func (s *localSession) Events() session.Events {
@@ -118,15 +115,14 @@ func (e events) At(i int) *session.Event {
 }
 
 type state struct {
-	mu    *sync.RWMutex
-	state map[string]any
+	sess *localSession
 }
 
 func (s *state) Get(key string) (any, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.sess.mu.RLock()
+	defer s.sess.mu.RUnlock()
 
-	val, ok := s.state[key]
+	val, ok := s.sess.state[key]
 	if !ok {
 		return nil, session.ErrStateKeyNotExist
 	}
@@ -135,10 +131,10 @@ func (s *state) Get(key string) (any, error) {
 }
 
 func (s *state) All() iter.Seq2[string, any] {
-	s.mu.RLock()
+	s.sess.mu.RLock()
 	// Create a copy of the state to iterate over it without holding the lock.
-	stateCopy := maps.Clone(s.state)
-	s.mu.RUnlock()
+	stateCopy := maps.Clone(s.sess.state)
+	s.sess.mu.RUnlock()
 
 	return func(yield func(key string, val any) bool) {
 		for k, v := range stateCopy {
@@ -150,10 +146,13 @@ func (s *state) All() iter.Seq2[string, any] {
 }
 
 func (s *state) Set(key string, value any) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.sess.mu.Lock()
+	defer s.sess.mu.Unlock()
 
-	s.state[key] = value
+	if s.sess.state == nil {
+		s.sess.state = make(map[string]any)
+	}
+	s.sess.state[key] = value
 	return nil
 }
 
