@@ -17,6 +17,7 @@ package session
 import (
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -82,5 +83,71 @@ func TestInMemoryGet_NumRecentEventsAllocatesOnlyReturnedEvents(t *testing.T) {
 		if cap(evs) != 5 {
 			t.Errorf("Get(After: %v) events capacity = %d, want 5", after, cap(evs))
 		}
+	}
+}
+
+func TestSessionState_NilMapSet(t *testing.T) {
+	s := &session{}
+	st := s.State()
+	if err := st.Set("k", "v"); err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		st   State
+	}{
+		{name: "same handle", st: st},
+		{name: "fresh handle", st: s.State()},
+	} {
+		got, err := tc.st.Get("k")
+		if err != nil {
+			t.Fatalf("%s Get(k) error = %v", tc.name, err)
+		}
+		if got != "v" {
+			t.Errorf("%s Get(k) = %v, want %q", tc.name, got, "v")
+		}
+	}
+}
+
+func TestSessionState_SeesMapInitializedLater(t *testing.T) {
+	s := &session{}
+	st := s.State()
+	s.mu.Lock()
+	err := s.appendEvent(&Event{Actions: EventActions{StateDelta: map[string]any{"k": "v"}}})
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatalf("appendEvent() error = %v", err)
+	}
+	got, err := st.Get("k")
+	if err != nil {
+		t.Fatalf("Get(k) error = %v", err)
+	}
+	if got != "v" {
+		t.Errorf("Get(k) = %v, want %q", got, "v")
+	}
+}
+
+func TestSessionState_ConcurrentStateAndAppend(t *testing.T) {
+	// Loop across fresh zero-value sessions so appendEvent repeatedly replaces
+	// a nil s.state map header concurrently with State().
+	for range 100 {
+		s := &session{}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			s.mu.Lock()
+			err := s.appendEvent(&Event{Actions: EventActions{StateDelta: map[string]any{"k": "v"}}})
+			s.mu.Unlock()
+			if err != nil {
+				t.Errorf("appendEvent() error = %v", err)
+			}
+		})
+		close(start)
+		st := s.State()
+		_, _ = st.Get("k")
+		for range st.All() {
+		}
+		wg.Wait()
 	}
 }
