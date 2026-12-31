@@ -19,11 +19,15 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/workflowagent"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/workflow"
 )
@@ -234,11 +238,15 @@ func TestRunner_WorkflowRetryPreservesCompletedChild(t *testing.T) {
 		nested       bool
 		childFailure bool
 		workflowNode bool
+		emitError    bool
 	}{
 		{name: "direct"},
 		{name: "nested", nested: true},
 		{name: "nested_body_failure", nested: true, childFailure: true},
 		{name: "workflow_node_body_failure", nested: true, childFailure: true, workflowNode: true},
+		{name: "direct_pre_child_error", emitError: true},
+		{name: "nested_body_failure_ancestor_error", nested: true, childFailure: true, emitError: true},
+		{name: "workflow_node_body_failure_ancestor_error", nested: true, childFailure: true, workflowNode: true, emitError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var chargeCalls, parentCalls, childCalls atomic.Int32
@@ -255,9 +263,22 @@ func TestRunner_WorkflowRetryPreservesCompletedChild(t *testing.T) {
 					return workflow.RunNode[string](ctx, compute, in, workflow.WithUseAsOutput())
 				}, workflow.NodeConfig{})
 			}
+			midStarted := make(chan struct{})
+			progressSent := make(chan error, 1)
 			child := charge
 			if tc.nested {
 				child = workflow.NewDynamicNode("mid", func(ctx agent.Context, in any, _ func(*session.Event) error) (string, error) {
+					if tc.emitError && parentCalls.Load() == 2 {
+						close(midStarted)
+						select {
+						case err := <-progressSent:
+							if err != nil {
+								return "", err
+							}
+						case <-time.After(5 * time.Second):
+							return "", errors.New("ancestor emit timed out")
+						}
+					}
 					out, err := workflow.RunNode[string](ctx, charge, in, workflow.WithRunID("charge"))
 					if err != nil {
 						return "", err
@@ -275,8 +296,24 @@ func TestRunner_WorkflowRetryPreservesCompletedChild(t *testing.T) {
 					t.Fatal("nested workflow construction failed")
 				}
 			}
-			p := workflow.NewDynamicNode("p", func(ctx agent.Context, in any, _ func(*session.Event) error) (string, error) {
-				parentCalls.Add(1)
+			p := workflow.NewDynamicNode("p", func(ctx agent.Context, in any, emit func(*session.Event) error) (string, error) {
+				if parentCalls.Add(1) == 2 && tc.emitError {
+					progress := session.NewEvent(ctx, ctx.InvocationID())
+					progress.ErrorCode = "transient"
+					if tc.nested {
+						// Persist the ancestor error after mid starts but before it calls charge.
+						go func() {
+							select {
+							case <-midStarted:
+								progressSent <- emit(progress)
+							case <-ctx.Done():
+							case <-time.After(5 * time.Second):
+							}
+						}()
+					} else if err := emit(progress); err != nil {
+						return "", err
+					}
+				}
 				out, err := workflow.RunNode[string](ctx, child, in, workflow.WithRunID("charge"))
 				if err != nil {
 					return "", err
@@ -344,5 +381,137 @@ func TestRunner_WorkflowRetryReplacesRecoveredChildFailures(t *testing.T) {
 	}
 	if !completed || leafCalls.Load() != 2 || midCalls.Load() != 3 || parentCalls.Load() != 2 {
 		t.Fatal("new child inventory retained a recovered leaf's stale failure")
+	}
+}
+
+func TestRunner_WorkflowLoopDetachedChildNotReplayedOnNextVisit(t *testing.T) {
+	var visits, childRuns atomic.Int32
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	child := workflow.NewFunctionNode("calc", func(ctx agent.Context, in string) (string, error) {
+		if childRuns.Add(1) == 1 {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(5 * time.Second):
+				return "", errors.New("detached child timed out")
+			}
+		}
+		return in, nil
+	}, workflow.NodeConfig{})
+	p := workflow.NewDynamicNode("p", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+		switch visits.Add(1) {
+		case 1:
+			go func() {
+				_, err := workflow.RunNode[string](ctx, child, "first")
+				done <- err
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(5 * time.Second):
+				return nil, errors.New("detached child did not start")
+			}
+			ev := session.NewEvent(ctx, ctx.InvocationID())
+			ev.Routes = []string{"again"}
+			return nil, emit(ev)
+		case 2:
+			close(release)
+			select {
+			case err := <-done:
+				if err != nil {
+					return nil, err
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(5 * time.Second):
+				return nil, errors.New("detached child did not finish")
+			}
+			return workflow.RunNode[string](ctx, child, "second")
+		default:
+			return nil, errors.New("unexpected loop visit")
+		}
+	}, workflow.NodeConfig{})
+	r := newJoinResumeRunner(t, []workflow.Edge{
+		{From: workflow.Start, To: p},
+		{From: p, To: p, Route: workflow.StringRoute("again")},
+	})
+	var got any
+	for ev, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.NodeInfo != nil && ev.NodeInfo.Path == "root@1/p@1" && ev.Output != nil {
+			got = ev.Output
+		}
+	}
+	if got != "second" || childRuns.Load() != 2 {
+		t.Fatalf("second visit matched=%t childRuns=%d, want true and 2", got == "second", childRuns.Load())
+	}
+}
+
+func TestRunner_WorkflowFirstActivation_OnEventPluginPreservesReplay(t *testing.T) {
+	var childRuns atomic.Int32
+	svc := session.InMemoryService()
+	child := workflow.NewFunctionNode("charge", func(agent.Context, any) (string, error) {
+		childRuns.Add(1)
+		return "charged", nil
+	}, workflow.NodeConfig{})
+	body := workflow.NewDynamicNode("p", func(ctx agent.Context, in any, emit func(*session.Event) error) (string, error) {
+		ev := session.NewEvent(ctx, ctx.InvocationID())
+		ev.CustomMetadata = map[string]any{"retry_progress": true}
+		if err := emit(ev); err != nil {
+			return "", err
+		}
+		return workflow.RunNode[string](ctx, child, in, workflow.WithRunID("charge"))
+	}, workflow.NodeConfig{})
+	plug, err := plugin.New(plugin.Config{
+		Name: "error-decorator",
+		BeforeRunCallback: func(ctx agent.InvocationContext) (*genai.Content, error) {
+			ev := session.NewEvent(ctx, ctx.InvocationID())
+			ev.NodeInfo = &session.NodeInfo{Path: "root@1/p@1/charge@charge"}
+			ev.Output = "seeded"
+			return nil, svc.AppendEvent(ctx, ctx.Session(), ev)
+		},
+		OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
+			if ev.CustomMetadata["retry_progress"] == true {
+				ev.ErrorCode = "transient"
+			}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatal("plugin construction failed")
+	}
+	root, err := workflowagent.New(workflowagent.Config{
+		Name:  "root",
+		Edges: []workflow.Edge{{From: workflow.Start, To: body}},
+	})
+	if err != nil {
+		t.Fatal("workflow agent construction failed")
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "repro",
+		Agent:             root,
+		SessionService:    svc,
+		AutoCreateSession: true,
+		PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{plug}},
+	})
+	if err != nil {
+		t.Fatal("runner construction failed")
+	}
+	var completed bool
+	for ev, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatal("runner failed")
+		}
+		if ev.Output == "seeded" && ev.NodeInfo != nil && ev.NodeInfo.Path == "root@1/p@1" {
+			completed = true
+		}
+	}
+	if got := childRuns.Load(); !completed || got != 0 {
+		t.Fatalf("replay completed=%t childRuns=%d, want true and 0", completed, got)
 	}
 }

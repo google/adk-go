@@ -89,6 +89,20 @@ func (pm *PluginManager) HasPlugins() bool {
 	return len(pm.plugins) > 0
 }
 
+// HasOnEventCallback reports whether any registered plugin defines an
+// OnEventCallback.
+func (pm *PluginManager) HasOnEventCallback() bool {
+	if pm == nil {
+		return false
+	}
+	for _, p := range pm.plugins {
+		if p.OnEventCallback() != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // Plugins returns a shallow copy of the registered plugins in registration
 // order, or nil if no plugins are registered. It is safe to call on a nil
 // PluginManager.

@@ -86,6 +86,12 @@ type scheduler struct {
 	// Per-node cancel funcs. Owned by the consumer goroutine.
 	runCancels map[string]context.CancelFunc
 
+	// Effective node paths already started in this scheduler run, used to
+	// force eager cache rehydration on any same-path reactivation (including
+	// retries, loop-backs, and deferred or fan-in re-triggers).
+	// Owned by the consumer goroutine.
+	startedPaths map[string]struct{}
+
 	// nodesCtx is the parent of every per-node context, and cancelNodes
 	// cancels it. A detached RunNode child runs under its node's context
 	// after the node completed, so cancelAll cancels this rather than
@@ -290,6 +296,7 @@ func newScheduler(parent agent.Context, g *graph, maxConcurrency int) *scheduler
 		terminals:      g.terminalNodeNames(),
 		runsByName:     map[string]*nodeRun{},
 		runCancels:     map[string]context.CancelFunc{},
+		startedPaths:   map[string]struct{}{},
 		retryTimers:    map[string]*time.Timer{},
 		deferred:       map[string][]pendingActivation{},
 		eventQueue:     eventQueue,
@@ -466,6 +473,18 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 	} else if s.graph.isRootWrapper {
 		nodePath = ""
 	}
+	var reactivated bool
+	if n != Start {
+		// Fall back to name when root wrapper leaves nodePath empty so distinct
+		// nodes never collide on "".
+		pathKey := nodePath
+		if pathKey == "" {
+			pathKey = name
+		}
+		if _, reactivated = s.startedPaths[pathKey]; !reactivated {
+			s.startedPaths[pathKey] = struct{}{}
+		}
+	}
 
 	runID := "1"
 	ofa := s.terminalAncestors(name)
@@ -490,6 +509,11 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 		perNodeCtx, cancel = perNodeCtx.WithAgentCancel()
 	}
 	perNodeCtx = withDetachedRuns(perNodeCtx, s.detached)
+	if reactivated {
+		// A loop-back reuses the same path; an earlier visit's detached child
+		// may still finish before this visit's first RunNode.
+		perNodeCtx = withEagerRehydrate(perNodeCtx)
+	}
 
 	ns := s.state.EnsureNode(name)
 	ns.Status = NodeRunning

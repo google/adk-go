@@ -303,6 +303,7 @@ func TestSubScheduler_UnrecordedChildFailureRemainsConservative(t *testing.T) {
 			}
 			ctx.sess = &eventsSession{events: persisted}
 			rebuilt := newDynamicSubScheduler(agent.Promote(ctx), parent, noopEmit).(*dynamicSubScheduler)
+			rebuilt.rehydrateCache()
 			if _, ok := rebuilt.resultByPath[midPath]; ok {
 				t.Fatal("failed child's own partial output survived")
 			}
