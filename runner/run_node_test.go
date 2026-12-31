@@ -26,6 +26,8 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"google.golang.org/genai"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -1102,8 +1104,9 @@ func TestRunner_PluginSharedReplacementIsNotModified(t *testing.T) {
 // TestRunner_PluginReplacementKeepsPartial checks that a replacement for a
 // streamed chunk stays partial, so it is not stored next to the full reply.
 func TestRunner_PluginReplacementKeepsPartial(t *testing.T) {
-	reply := func(text string, partial bool) *session.Event {
+	reply := func(id, text string, partial bool) *session.Event {
 		return &session.Event{
+			ID:          id,
 			Author:      "custom",
 			LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(text, genai.RoleModel), Partial: partial},
 		}
@@ -1112,7 +1115,9 @@ func TestRunner_PluginReplacementKeepsPartial(t *testing.T) {
 		Name: "custom",
 		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
 			return func(yield func(*session.Event, error) bool) {
-				for _, ev := range []*session.Event{reply("my ", true), reply("secret", true), reply("my secret", false)} {
+				for _, ev := range []*session.Event{
+					reply("stream-1", "my ", true), reply("stream-1", "secret", true), reply("stream-1", "my secret", false),
+				} {
 					if !yield(ev, nil) {
 						return
 					}
@@ -1150,6 +1155,8 @@ func TestRunner_PluginReplacementKeepsPartial(t *testing.T) {
 	tests := []struct {
 		name string
 		root agent.Agent
+		// replacementID is the ID the plugin sets on every replacement.
+		replacementID string
 		// replacementPartial is what the plugin sets on every replacement.
 		replacementPartial bool
 		wantStreamed       []chunk
@@ -1166,6 +1173,13 @@ func TestRunner_PluginReplacementKeepsPartial(t *testing.T) {
 			root:         llmRoot,
 			wantStreamed: []chunk{{"MY ", true}, {"SECRET", true}, {"MY SECRET", false}},
 			wantStored:   []chunk{{"MY SECRET", false}},
+		},
+		{
+			name:          "replacement has an ID of its own",
+			root:          sequential,
+			replacementID: "plugin-1",
+			wantStreamed:  []chunk{{"MY ", true}, {"SECRET", true}, {"MY SECRET", false}},
+			wantStored:    []chunk{{"MY SECRET", false}},
 		},
 		{
 			name:               "plugin marks the full reply partial",
@@ -1185,7 +1199,7 @@ func TestRunner_PluginReplacementKeepsPartial(t *testing.T) {
 					if ev.Author != "custom" {
 						return nil, nil
 					}
-					return reply(strings.ToUpper(ev.Content.Parts[0].Text), tt.replacementPartial), nil
+					return reply(tt.replacementID, strings.ToUpper(ev.Content.Parts[0].Text), tt.replacementPartial), nil
 				},
 			})
 			if err != nil {
@@ -1289,9 +1303,25 @@ func TestRunner_PluginFinalizesChunk(t *testing.T) {
 
 	ctx := t.Context()
 	// The database service rejects a second event with the same ID.
-	svc, err := database.NewSessionService(sqlite.Open(filepath.Join(t.TempDir(), "session.db")))
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "session.db")),
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		t.Fatalf("NewSessionService() error = %v", err)
+		t.Fatalf("gorm.Open() error = %v", err)
+	}
+	// Close the database before TempDir cleanup: Windows cannot remove an open file.
+	t.Cleanup(func() {
+		sqlDB, err := db.DB()
+		if err != nil {
+			t.Errorf("db.DB() error = %v", err)
+			return
+		}
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("sqlDB.Close() error = %v", err)
+		}
+	})
+	svc, err := database.NewSessionServiceFromDB(db)
+	if err != nil {
+		t.Fatalf("NewSessionServiceFromDB() error = %v", err)
 	}
 	if err := database.AutoMigrate(svc); err != nil {
 		t.Fatalf("AutoMigrate() error = %v", err)
@@ -1318,6 +1348,9 @@ func TestRunner_PluginFinalizesChunk(t *testing.T) {
 		}
 		if ev.Author == "custom" {
 			streamed = append(streamed, chunk{ev.Content.Parts[0].Text, ev.Partial})
+			if ev.Partial && ev.ID != streamID {
+				t.Errorf("partial chunk ID = %q, want %q", ev.ID, streamID)
+			}
 		}
 	}
 	got, err := svc.Get(ctx, &session.GetRequest{AppName: nodeTestApp, UserID: nodeTestUser, SessionID: nodeTestSession})
