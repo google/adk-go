@@ -40,15 +40,17 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 		if asLLMAgent(ctx.Agent()) == nil || ctx.Session() == nil {
 			return
 		}
-		var events []*session.Event
-		for ev := range ctx.Session().Events().All() {
-			if utils.EventBelongsToBranch(ctx.Branch(), ev.Branch) {
-				events = append(events, ev)
-			}
-		}
-		answers := credentialAnswers(events)
+		sessEvents := ctx.Session().Events()
+		n, branch := sessEvents.Len(), ctx.Branch()
+		answers := credentialAnswers(sessEvents, n, branch)
 		if len(answers) == 0 {
 			return
+		}
+		events := make([]*session.Event, 0, n)
+		for i := range n {
+			if ev := sessEvents.At(i); utils.EventBelongsToBranch(branch, ev.Branch) {
+				events = append(events, ev)
+			}
 		}
 		agentName := ctx.Agent().Name()
 		requests, err := issuedCredentialRequests(events, agentName, answers)
@@ -91,21 +93,27 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 }
 
 // credentialAnswers returns the answers to adk_request_credential calls by
-// call ID, when the latest event with content is the user's. Any later event
-// means the answers were already handled earlier in the invocation.
-func credentialAnswers(events []*session.Event) map[string]map[string]any {
-	for _, ev := range slices.Backward(events) {
-		if ev.Content == nil {
+// call ID when the latest in-branch event with content in events[:n] is the
+// user's. Any later such event means the answers were already handled earlier
+// in the invocation.
+func credentialAnswers(events session.Events, n int, branch string) map[string]map[string]any {
+	for i := n - 1; i >= 0; i-- {
+		ev := events.At(i)
+		if !utils.EventBelongsToBranch(branch, ev.Branch) || ev.Content == nil {
 			continue
 		}
 		if ev.Author != "user" {
 			return nil
 		}
-		answers := map[string]map[string]any{}
-		for _, resp := range utils.FunctionResponses(ev.Content) {
-			if resp.Name == toolauth.RequestCredentialFunctionCallName {
-				answers[resp.ID] = resp.Response
+		var answers map[string]map[string]any
+		for resp := range ev.FunctionResponses() {
+			if resp.Name != toolauth.RequestCredentialFunctionCallName {
+				continue
 			}
+			if answers == nil {
+				answers = map[string]map[string]any{}
+			}
+			answers[resp.ID] = resp.Response
 		}
 		return answers
 	}

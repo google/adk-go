@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
-	"slices"
 
 	"google.golang.org/genai"
 
@@ -37,24 +36,15 @@ type confirmedCall struct {
 
 func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
-		llmAgent := asLLMAgent(ctx.Agent())
-		if llmAgent == nil {
+		if asLLMAgent(ctx.Agent()) == nil || ctx.Session() == nil {
 			return // In python, no error is yielded.
 		}
 
-		toolsmap := make(map[string]tool.Tool)
-		for _, tool := range f.Tools {
-			toolsmap[tool.Name()] = tool
-		}
-
-		var events []*session.Event
-		if ctx.Session() != nil {
-			for e := range ctx.Session().Events().All() {
-				events = append(events, e)
-			}
-		}
-		confirmationResponses := make(map[string]toolconfirmation.ToolConfirmation)
-		for _, event := range slices.Backward(events) {
+		sessEvents := ctx.Session().Events()
+		n := sessEvents.Len()
+		var confirmationResponses map[string]toolconfirmation.ToolConfirmation
+		for i := n - 1; i >= 0; i-- {
+			event := sessEvents.At(i)
 			// Find the first event authored by user
 			if event.Author != "user" {
 				continue
@@ -107,6 +97,9 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 						}
 					}
 				}
+				if confirmationResponses == nil {
+					confirmationResponses = make(map[string]toolconfirmation.ToolConfirmation)
+				}
 				confirmationResponses[funcResp.ID] = tc
 			}
 			break
@@ -114,6 +107,15 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 
 		if len(confirmationResponses) == 0 {
 			return
+		}
+
+		events := make([]*session.Event, n)
+		for i := range n {
+			events[i] = sessEvents.At(i)
+		}
+		toolsmap := make(map[string]tool.Tool, len(f.Tools))
+		for _, tool := range f.Tools {
+			toolsmap[tool.Name()] = tool
 		}
 
 		responseLatestIndex := make(map[string]int)
