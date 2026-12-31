@@ -16,6 +16,7 @@ package adka2a
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"log/slog"
@@ -1132,6 +1133,59 @@ type testRunner struct {
 
 func (r *testRunner) Run(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig) iter.Seq2[*session.Event, error] {
 	return r.runFunc(ctx, userID, sessionID, msg, cfg)
+}
+
+func TestExecutor_LargeIntegerInToolResponse(t *testing.T) {
+	testCases := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{name: "just beyond 2^53", value: int64(9007199254740993), want: `{"ids":[9007199254740993]}`},
+		{name: "beyond uint64", value: json.Number("18446744073709551617"), want: `{"ids":[18446744073709551617]}`},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			response := genai.NewPartFromFunctionResponse("lookup", map[string]any{"ids": []any{tc.value}})
+			agent, err := newEventReplayAgent([]*session.Event{{LLMResponse: modelResponseFromParts(response)}}, nil)
+			if err != nil {
+				t.Fatalf("newEventReplayAgent() error = %v, want nil", err)
+			}
+			handler := a2asrv.NewHandler(NewExecutor(ExecutorConfig{
+				RunnerConfig: runner.Config{AppName: agent.Name(), Agent: agent, SessionService: session.InMemoryService()},
+			}))
+
+			result, err := handler.SendMessage(t.Context(), &a2a.SendMessageRequest{
+				Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+			})
+			if err != nil {
+				t.Fatalf("handler.SendMessage() error = %v, want nil", err)
+			}
+			// Read the task back, so the value also went through the task store.
+			task, err := handler.GetTask(t.Context(), &a2a.GetTaskRequest{ID: result.TaskInfo().TaskID})
+			if err != nil {
+				t.Fatalf("handler.GetTask() error = %v, want nil", err)
+			}
+
+			if task.Status.State != a2a.TaskStateCompleted {
+				t.Fatalf("task.Status.State = %q, want %q", task.Status.State, a2a.TaskStateCompleted)
+			}
+			if len(task.Artifacts) != 1 || len(task.Artifacts[0].Parts) != 1 {
+				t.Fatalf("task.Artifacts = %+v, want one artifact with one part", task.Artifacts)
+			}
+			data, ok := task.Artifacts[0].Parts[0].Data().(map[string]any)
+			if !ok {
+				t.Fatalf("part data is %T, want map[string]any", task.Artifacts[0].Parts[0].Data())
+			}
+			got, err := json.Marshal(data["response"])
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v, want nil", err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("tool response in the task = %s, want %s", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestExecutor_ExposeErrorDetails(t *testing.T) {

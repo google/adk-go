@@ -15,9 +15,246 @@
 package console
 
 import (
+	"iter"
 	"strings"
 	"testing"
+
+	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/internal/testutil"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 )
+
+func TestConsoleThoughtParts(t *testing.T) {
+	parts := []*genai.Part{
+		{Text: "Think", Thought: true},
+		{ThoughtSignature: []byte("signature")},
+		{Text: "ing.", Thought: true},
+		{Text: "Hel"},
+		{Text: "lo!"},
+	}
+	for _, tc := range []struct {
+		name         string
+		mode         string
+		showThoughts bool
+		want         string
+	}{
+		{"none/default", "none", false, "Agent -> Hello!"},
+		{"sse/default", "sse", false, "Agent -> Hello!"},
+		{"none/show", "none", true, "Thought: Thinking.\nAgent -> Hello!"},
+		{"sse/show", "sse", true, "Thought: Thinking.\nAgent -> Hello!"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replies := []*genai.Content{{Role: genai.RoleModel, Parts: parts}}
+			if tc.mode == "sse" {
+				replies = nil
+				for _, part := range parts {
+					replies = append(replies, &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{part}})
+				}
+			}
+			a, err := llmagent.New(llmagent.Config{
+				Name: "test",
+				Model: &testutil.MockModel{
+					Responses:            replies,
+					StreamResponsesCount: len(replies),
+				},
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+			args := []string{"-streaming_mode", tc.mode}
+			if tc.showThoughts {
+				args = append(args, "-show-thoughts")
+			}
+			out := runConsole(t, config, "hi\n", args...)
+			if !strings.Contains(out, "\nUser -> \n"+tc.want+"\nUser -> ") {
+				t.Error("console turn did not match the expected thought and answer output")
+			}
+		})
+	}
+}
+
+func TestConsoleShowsWorkflowOutputAfterThoughts(t *testing.T) {
+	a, err := agent.New(agent.Config{
+		Name: "test",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for _, text := range []string{"First.", "Second."} {
+					thought := session.NewEvent(ctx, ctx.InvocationID())
+					thought.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: text, Thought: true}}}
+					if !yield(thought, nil) {
+						return
+					}
+				}
+				result := session.NewEvent(ctx, ctx.InvocationID())
+				result.Output = "Done."
+				yield(result, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+	out := runConsole(t, config, "hi\n", "-show-thoughts")
+	if !strings.Contains(out, "\nUser -> \nThought: First.\nThought: Second.\nAgent -> Done.\nUser -> ") {
+		t.Error("console did not separate the summaries and workflow result")
+	}
+}
+
+func TestConsoleThoughtsAcrossToolCall(t *testing.T) {
+	lookup, err := functiontool.New(functiontool.Config{Name: "lookup"},
+		func(agent.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "test",
+		Tools: []tool.Tool{lookup},
+		Model: &testutil.MockModel{
+			StreamResponsesCount: 1,
+			Responses: []*genai.Content{
+				{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Text: "Looking.", Thought: true},
+					{Text: "Checking."},
+					{FunctionCall: &genai.FunctionCall{Name: "lookup", ID: "call"}},
+				}},
+				{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Text: "Done.", Thought: true},
+					{Text: "Ready."},
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+	out := runConsole(t, config, "hi\n", "-streaming_mode", "sse", "-show-thoughts")
+	if !strings.Contains(out, "\nUser -> \nThought: Looking.\nAgent -> Checking.\nThought: Done.\nAgent -> Ready.\nUser -> ") {
+		t.Error("console did not print each reasoning summary and answer exactly once across the tool call")
+	}
+}
+
+func TestConsoleSSEInterleavedStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		siblingBranch string
+		siblingAuthor string
+		siblingNode   *session.NodeInfo
+		showThoughts  bool
+	}{
+		{name: "parallel branches", siblingBranch: "parallel.lookup", siblingAuthor: "root"},
+		{name: "different authors", siblingAuthor: "lookup", showThoughts: true},
+		{name: "workflow nodes", siblingAuthor: "root", siblingNode: &session.NodeInfo{Path: "workflow/lookup@1"}, showThoughts: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := agent.New(agent.Config{
+				Name: "root",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						streamed := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+							{Text: "Ready."}, {Text: "Think", Thought: true},
+						}}
+						partial := session.NewEvent(ctx, ctx.InvocationID())
+						partial.Partial, partial.Content = true, streamed
+						if !yield(partial, nil) {
+							return
+						}
+						call := session.NewEvent(ctx, ctx.InvocationID())
+						call.Branch, call.Author, call.NodeInfo = tc.siblingBranch, tc.siblingAuthor, tc.siblingNode
+						call.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+							{FunctionCall: &genai.FunctionCall{Name: "lookup", ID: "call"}},
+						}}
+						if !yield(call, nil) {
+							return
+						}
+						final := session.NewEvent(ctx, ctx.InvocationID())
+						final.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+							{Text: "Ready."}, {Text: "Thinking.", Thought: true},
+						}}
+						yield(final, nil)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"-streaming_mode", "sse"}
+			want := "Agent -> Ready."
+			if tc.showThoughts {
+				args = append(args, "-show-thoughts")
+				want += "\nThought: Thinking."
+			}
+			out := runConsole(t, &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}, "hi\n", args...)
+			if !strings.Contains(out, "\nUser -> \n"+want+"\nUser -> ") {
+				t.Error("console did not print the streamed reply exactly once across a sibling tool call")
+			}
+		})
+	}
+}
+
+func TestConsoleSSEFinalSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		partial []*genai.Part
+		final   []*genai.Part
+		want    string
+	}{
+		{
+			name:    "final extends and regroups thought",
+			partial: []*genai.Part{{Text: "Think", Thought: true}},
+			final: []*genai.Part{
+				{Text: "Thi", Thought: true}, {Text: "nking.", Thought: true}, {Text: "Done."},
+			},
+			want: "Thought: Thinking.\nAgent -> Done.",
+		},
+		{
+			name:    "nil part in partial",
+			partial: []*genai.Part{nil, {Text: "A"}},
+			final:   []*genai.Part{{Text: "A"}},
+			want:    "Agent -> A",
+		},
+		{
+			name:    "final replaces partial",
+			partial: []*genai.Part{{Text: "Cat"}},
+			final:   []*genai.Part{{Text: "Dog"}},
+			want:    "Agent -> CatDog",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := agent.New(agent.Config{
+				Name: "test",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						partial := session.NewEvent(ctx, ctx.InvocationID())
+						partial.Partial = true
+						partial.Content = &genai.Content{Role: genai.RoleModel, Parts: tc.partial}
+						if !yield(partial, nil) {
+							return
+						}
+						final := session.NewEvent(ctx, ctx.InvocationID())
+						final.Content = &genai.Content{Role: genai.RoleModel, Parts: tc.final}
+						yield(final, nil)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := runConsole(t, &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}, "hi\n", "-streaming_mode", "sse", "-show-thoughts")
+			if !strings.Contains(out, "\nUser -> \n"+tc.want+"\nUser -> ") {
+				t.Error("console turn did not match the expected streamed and final text")
+			}
+		})
+	}
+}
 
 func TestConsolePipedPromptWithoutTrailingNewline(t *testing.T) {
 	tests := []struct {

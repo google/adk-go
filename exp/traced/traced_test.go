@@ -149,6 +149,38 @@ func TestGenerateContent(t *testing.T) {
 	}
 }
 
+func TestGenerateContentNamesTheModelOfTheRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  *model.LLMRequest
+		want string
+	}{
+		{name: "request names another model", req: &model.LLMRequest{Model: "larger-model"}, want: "larger-model"},
+		{name: "request names no model", req: &model.LLMRequest{}, want: "test-model"},
+		{name: "nil request", want: "test-model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter, ic, _ := record(t)
+			m := &scriptLLM{responses: []*model.LLMResponse{text("hi", genai.FinishReasonStop)}}
+			for _, err := range traced.GenerateContent(ic, m, tc.req, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			spans := exporter.GetSpans()
+			if len(spans) != 1 {
+				t.Fatalf("spans = %v, want generate_content alone", spans.Snapshots())
+			}
+			if want := "generate_content " + tc.want; spans[0].Name != want {
+				t.Errorf("span name = %q, want %q", spans[0].Name, want)
+			}
+			if v, _ := attr(spans[0], "gen_ai.request.model"); v != tc.want {
+				t.Errorf("gen_ai.request.model = %q, want %q", v, tc.want)
+			}
+		})
+	}
+}
+
 func countNil(rs []*model.LLMResponse) int {
 	n := 0
 	for _, r := range rs {

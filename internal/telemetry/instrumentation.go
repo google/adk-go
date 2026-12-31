@@ -261,6 +261,9 @@ func (c *generateContentCall[T]) relay(ctx context.Context, call func(context.Co
 			c.reportError(err)
 		}
 		switch {
+		case c.ended || (resp == nil && err == nil):
+			// After the end, what an aggregator assembles from the chunks
+			// already recorded.
 		case legacy:
 			c.result.Response, c.result.EventID = resp, eventID
 			if err != nil {
@@ -269,9 +272,6 @@ func (c *generateContentCall[T]) relay(ctx context.Context, call func(context.Co
 				logResponse(ctx, resp, c.params.Backend)
 				c.end(ctx)
 			}
-		case c.ended || (resp == nil && err == nil):
-			// After the end, what an aggregator assembles from the chunks
-			// already recorded.
 		default:
 			if resp != nil {
 				c.result.Response, c.result.EventID = resp, eventID

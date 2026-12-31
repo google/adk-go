@@ -131,6 +131,28 @@ func TestNullableToJSONSchema(t *testing.T) {
 	}
 }
 
+func TestNullableToJSONSchemaReportsChange(t *testing.T) {
+	schema := decode[map[string]any](t, `{"type":"array","nullable":true,"items":{"type":"string"}}`)
+	if !schemautil.NullableToJSONSchema(schema) {
+		t.Error("NullableToJSONSchema() = false after removing nullable from the parent")
+	}
+	if schemautil.NullableToJSONSchema(schema) {
+		t.Error("NullableToJSONSchema() = true on an already converted schema")
+	}
+}
+
+func TestNullableToJSONSchemaEquivalentNumbers(t *testing.T) {
+	schema := map[string]any{
+		"nullable": true,
+		"const":    json.Number("1"),
+		"enum":     []any{json.Number("1.0")},
+	}
+	schemautil.NullableToJSONSchema(schema)
+	if !cmp.Equal(schema["enum"], []any{json.Number("1"), nil}) {
+		t.Error("nullable enum lost the value shared with its numeric const")
+	}
+}
+
 // TestNullableToJSONSchemaKeywords checks that a nullable schema accepts null
 // and is otherwise as strict as before, whichever keywords constrain it.
 func TestNullableToJSONSchemaKeywords(t *testing.T) {

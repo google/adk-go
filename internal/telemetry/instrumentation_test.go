@@ -1374,3 +1374,79 @@ func TestWrapInvocationIter_PanicHandling(t *testing.T) {
 		})
 	}
 }
+
+func TestInstrumentGenerateContent_LegacyNilAndPostEnd(t *testing.T) {
+	first := &model.LLMResponse{Content: genai.NewContentFromText("first", genai.RoleModel)}
+	second := &model.LLMResponse{Content: genai.NewContentFromText("second", genai.RoleModel)}
+	boom := errors.New("boom")
+
+	for _, tc := range []struct {
+		name        string
+		steps       []modelStep
+		wantYielded int
+		wantChoices int
+		wantStatus  codes.Code
+	}{
+		{
+			name:        "skips nil response without panicking",
+			steps:       []modelStep{{}, {resp: first}},
+			wantYielded: 2,
+			wantChoices: 1,
+		},
+		{
+			name:        "skips response after span ended",
+			steps:       []modelStep{{resp: first}, {resp: second}},
+			wantYielded: 2,
+			wantChoices: 1,
+		},
+		{
+			name:        "nil response with error still ends span",
+			steps:       []modelStep{{err: boom}},
+			wantYielded: 1,
+			wantChoices: 0,
+			wantStatus:  codes.Error,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_36"})
+			spans := setupTestTracer(t)
+			logs := &inMemoryExporter{}
+			OverrideLoggerForTesting(t, sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(logs))))
+
+			call := func(context.Context) iter.Seq2[*model.LLMResponse, error] {
+				return func(yield func(*model.LLMResponse, error) bool) {
+					for _, s := range tc.steps {
+						if !yield(s.resp, s.err) {
+							return
+						}
+					}
+				}
+			}
+			params := GenerateContentParams{ModelName: "m", Request: &model.LLMRequest{}, Stream: true}
+			yielded := 0
+			for range InstrumentGenerateContent(t.Context(), params, func(r *model.LLMResponse) (*model.LLMResponse, string) { return r, "" }, call) { //nolint:errcheck // test yields boom error on purpose
+				yielded++
+			}
+
+			if yielded != tc.wantYielded {
+				t.Errorf("yielded %d items, want %d", yielded, tc.wantYielded)
+			}
+			gotSpans := spans.GetSpans()
+			if len(gotSpans) != 1 {
+				t.Fatalf("got %d spans, want 1", len(gotSpans))
+			}
+			if gotSpans[0].Status.Code != tc.wantStatus {
+				t.Errorf("status = %v, want %v", gotSpans[0].Status.Code, tc.wantStatus)
+			}
+			choices := 0
+			for _, rec := range logs.records {
+				if rec.EventName() == choiceEventName {
+					choices++
+				}
+			}
+			if choices != tc.wantChoices {
+				t.Errorf("got %d %s log records, want %d", choices, choiceEventName, tc.wantChoices)
+			}
+		})
+	}
+}

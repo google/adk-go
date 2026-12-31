@@ -45,8 +45,23 @@ type resumedJoin struct {
 // resumes the sibling emitted.
 func runSchemaReplyThroughJoin(t *testing.T, reply string) resumedJoin {
 	t.Helper()
-	svc, err := database.NewSessionService(sqlite.Open(filepath.Join(t.TempDir(), "sessions.db")),
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "sessions.db")),
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close the database before TempDir cleanup: Windows cannot remove an open file.
+	t.Cleanup(func() {
+		sqlDB, err := db.DB()
+		if err != nil {
+			t.Errorf("db.DB() error = %v", err)
+			return
+		}
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("sqlDB.Close() error = %v", err)
+		}
+	})
+	svc, err := database.NewSessionServiceFromDB(db)
 	if err != nil {
 		t.Fatal(err)
 	}

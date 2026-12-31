@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -53,7 +54,8 @@ const maxSearchResults = 10
 // A query and the stored text are split into words: runs of letters, numbers,
 // underscores and combining marks, taken after Unicode NFC normalization and
 // lowercased with full Unicode case mapping. A mark with no base character
-// before it is dropped. A word that mixes Latin and other scripts, such as the
+// before it is dropped. A digit keycap emoji such as 1️⃣ is a word of its own,
+// even when it touches other text. A word that mixes Latin and other scripts, such as the
 // Python in 私はPythonを使う, also yields each single-script run as a word, in
 // the query as in the stored text; ASCII digits and underscores count as
 // Latin, and a mark stays in the run of the character before it. Each such run is a query word of its own, so it adds to the
@@ -383,15 +385,22 @@ func extractWordsLower(text string) map[string]struct{} {
 	return res
 }
 
+// digitKeycap matches a digit keycap emoji such as 1️⃣: a digit, an optional
+// variation selector U+FE0F, and the combining enclosing keycap U+20E3.
+var digitKeycap = regexp.MustCompile(`[0-9]\x{FE0F}?\x{20E3}`)
+
 // tokens returns the words of the NFC form of text, in their original case:
 // runs of letters, numbers, underscores and combining marks, as adk-python's
 // extract_word_tokens does. Marks such as Thai tone marks and Devanagari
 // vowel signs are part of a word, but a mark with no base character before it is
 // dropped: the emoji variation selector U+FE0F would otherwise match any
-// emoji.
+// emoji. A digit keycap emoji is a word of its own, as in adk-python: its marks
+// would otherwise join it to the next word, so that a query for Install would
+// not find 1️⃣Install.
 func tokens(text string) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		for word := range strings.FieldsFuncSeq(norm.NFC.String(text), func(r rune) bool {
+		text := digitKeycap.ReplaceAllString(norm.NFC.String(text), " $0 ")
+		for word := range strings.FieldsFuncSeq(text, func(r rune) bool {
 			return !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '_' && !isMark(r)
 		}) {
 			if word = strings.TrimLeftFunc(word, isMark); word != "" && !yield(word) {
