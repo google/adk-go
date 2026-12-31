@@ -17,6 +17,7 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -86,7 +87,7 @@ func (c *AgentEngineAPIController) Query(rw http.ResponseWriter, req *http.Reque
 			return
 		}
 
-		err = json.Unmarshal(payload, &query)
+		err = unmarshalQuery(payload, &query)
 		if err != nil {
 			http.Error(rw, err.Error(), http.StatusBadRequest)
 			return
@@ -111,4 +112,68 @@ func (c *AgentEngineAPIController) handleQuery(context context.Context, rw http.
 		return fmt.Errorf("%w: unrecognized class method", helper.ErrInvalidRequest)
 	}
 	return handler.Handle(context, rw, payload)
+}
+
+type queryClassMethod struct {
+	ClassMethod string `json:"class_method"`
+}
+
+// unmarshalQuery decodes only class_method unless payload may contain a JSON
+// number that overflows float64, which encoding/json rejects when decoding into
+// any. Fast-path errors are re-run against models.Query so error messages,
+// struct names, and precedence match json.Unmarshal(payload, query) verbatim.
+func unmarshalQuery(payload []byte, query *models.Query) error {
+	if mayContainOverflowNumber(payload) {
+		return json.Unmarshal(payload, query)
+	}
+	var fast queryClassMethod
+	if err := json.Unmarshal(payload, &fast); err != nil {
+		return json.Unmarshal(payload, query)
+	}
+	query.ClassMethod = fast.ClassMethod
+	return nil
+}
+
+// mayContainOverflowNumber reports whether b could contain a nested JSON number
+// (after ':', ',', or '[') whose value overflows float64. False positives are
+// safe and route the payload through models.Query. Underflow is ignored because
+// strconv.ParseFloat returns (0, nil) rather than ErrRange.
+func mayContainOverflowNumber(b []byte) bool {
+	for _, delim := range [3]byte{':', ',', '['} {
+		for s := b; len(s) > 0; {
+			off := bytes.IndexByte(s, delim)
+			if off < 0 {
+				break
+			}
+			s = s[off+1:]
+			j := 0
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
+				j++
+			}
+			if j < len(s) && s[j] == '-' {
+				j++
+			}
+			intStart := j
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				j++
+			}
+			if j == intStart {
+				continue
+			}
+			if j-intStart > 300 {
+				return true
+			}
+			if j < len(s) && s[j] == '.' {
+				j++
+				for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+					j++
+				}
+			}
+			if j < len(s) && (s[j] == 'e' || s[j] == 'E') && !(j+1 < len(s) && s[j+1] == '-') {
+				return true
+			}
+			s = s[j:]
+		}
+	}
+	return false
 }

@@ -15,6 +15,7 @@
 package method
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,29 +62,10 @@ func (s *streamQueryHandler) Handle(ctx context.Context, rw http.ResponseWriter,
 
 // streamJSONL streams a single line for each event or error
 func (s *streamQueryHandler) streamJSONL(ctx context.Context, rw http.ResponseWriter, payload []byte) error {
-	var req models.StreamQueryRequest
-
-	// try to unmarshal models.StreamQueryRequest first
-	err := json.Unmarshal(payload, &req)
+	req, err := decodeStreamQueryRequest(payload, messageStartsWithQuote(payload))
 	if err != nil {
-		// try to unmarshal models.StreamQueryTextRequest
-		var reqText models.StreamQueryTextRequest
-		errText := json.Unmarshal(payload, &reqText)
-		if errText != nil {
-			// cannot unmarshall to models.StreamQueryRequest and models.StreamQueryTextRequest
-			err = fmt.Errorf("%w: json.Unmarshal() failed both for models.StreamQueryRequest (%w) and models.StreamQueryTextRequest (%w)", helper.ErrInvalidRequest, err, errText)
-			log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
-			return err
-		}
-		// got text, create a full content based on that text
-		req = models.StreamQueryRequest{
-			ClassMethod: reqText.ClassMethod,
-			Input: models.StreamQueryInput{
-				UserID:    reqText.Input.UserID,
-				SessionID: reqText.Input.SessionID,
-				Message:   *genai.NewContentFromText(reqText.Input.Message, genai.RoleUser),
-			},
-		}
+		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
+		return err
 	}
 
 	if err := requireUserID(req.Input.UserID); err != nil {
@@ -225,4 +207,75 @@ func (s *streamQueryHandler) run(ctx context.Context, req *models.StreamQueryReq
 	return r.Run(ctx, req.Input.UserID, req.Input.SessionID, message, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
 	}), nil
+}
+
+func streamQueryRequestFromText(reqText models.StreamQueryTextRequest) models.StreamQueryRequest {
+	return models.StreamQueryRequest{
+		ClassMethod: reqText.ClassMethod,
+		Input: models.StreamQueryInput{
+			UserID:    reqText.Input.UserID,
+			SessionID: reqText.Input.SessionID,
+			Message:   *genai.NewContentFromText(reqText.Input.Message, genai.RoleUser),
+		},
+	}
+}
+
+// decodeStreamQueryRequest decodes payload into models.StreamQueryRequest,
+// accepting either a genai.Content object or a plain string for input.message.
+// Missing or null message remains the zero genai.Content, preserving existing
+// Go behavior rather than rejecting like Python AdkApp.async_stream_query.
+//
+// When textFirst is true, StreamQueryTextRequest is tried first and returned
+// early only when errText == nil and Message != "". Because StreamQueryRequest
+// and StreamQueryTextRequest differ only in Message (genai.Content vs string)
+// and encoding/json records a sticky error when a JSON string targets a plain
+// struct, that guarantees the struct decode would fail, so output is identical
+// regardless of textFirst.
+func decodeStreamQueryRequest(payload []byte, textFirst bool) (models.StreamQueryRequest, error) {
+	// Allocate reqText lazily so structured payloads do not pay its heap escape.
+	var reqText *models.StreamQueryTextRequest
+	var errText error
+	if textFirst {
+		reqText = new(models.StreamQueryTextRequest)
+		errText = json.Unmarshal(payload, reqText)
+		if errText == nil && reqText.Input.Message != "" {
+			return streamQueryRequestFromText(*reqText), nil
+		}
+	}
+
+	var req models.StreamQueryRequest
+	err := json.Unmarshal(payload, &req)
+	if err == nil {
+		return req, nil
+	}
+	if reqText == nil {
+		reqText = new(models.StreamQueryTextRequest)
+		errText = json.Unmarshal(payload, reqText)
+	}
+	if errText != nil {
+		return req, fmt.Errorf("%w: json.Unmarshal() failed both for models.StreamQueryRequest (%w) and models.StreamQueryTextRequest (%w)", helper.ErrInvalidRequest, err, errText)
+	}
+	return streamQueryRequestFromText(*reqText), nil
+}
+
+var messageKey = []byte(`"message"`)
+
+// messageStartsWithQuote reports whether the first "message" member in b
+// begins with '"'. It is only an ordering hint: decodeStreamQueryRequest
+// guarantees identical results on any false positive (such as a nested
+// "message" field or quoted text) or false negative.
+func messageStartsWithQuote(b []byte) bool {
+	for s := b; ; {
+		_, after, ok := bytes.Cut(s, messageKey)
+		if !ok {
+			return false
+		}
+		after = bytes.TrimLeft(after, " \t\r\n")
+		if len(after) == 0 || after[0] != ':' {
+			s = after
+			continue
+		}
+		after = bytes.TrimLeft(after[1:], " \t\r\n")
+		return len(after) > 0 && after[0] == '"'
+	}
 }
