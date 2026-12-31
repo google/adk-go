@@ -45,13 +45,21 @@ func isThinkingEnabled(tc *genai.ThinkingConfig) bool {
 	return tc != nil && tc.ThinkingBudget != nil && *tc.ThinkingBudget != 0
 }
 
-func buildThinkingParam(cfg *genai.GenerateContentConfig) anthropic.ThinkingConfigParamUnion {
+func buildThinkingParam(modelID string, cfg *genai.GenerateContentConfig) anthropic.ThinkingConfigParamUnion {
 	if cfg == nil || cfg.ThinkingConfig == nil || cfg.ThinkingConfig.ThinkingBudget == nil {
 		return anthropic.ThinkingConfigParamUnion{}
 	}
 	budget := *cfg.ThinkingConfig.ThinkingBudget
 	switch {
 	case budget == 0:
+		// Sonnet 5.5 is the only model that rejects disabled but accepts
+		// between_tools. The prefix also matches versioned IDs such as
+		// claude-sonnet-5-5@20260928. adk-python sends disabled for every
+		// model, so this differs on purpose.
+		if strings.HasPrefix(modelID, "claude-sonnet-5-5") {
+			betweenTools := anthropic.NewThinkingConfigBetweenToolsParam()
+			return anthropic.ThinkingConfigParamUnion{OfBetweenTools: &betweenTools}
+		}
 		disabled := anthropic.NewThinkingConfigDisabledParam()
 		return anthropic.ThinkingConfigParamUnion{OfDisabled: &disabled}
 	case budget < 0:
@@ -117,12 +125,17 @@ func buildOutputFormatSchema(cfg *genai.GenerateContentConfig) (map[string]any, 
 		return nil, false, fmt.Errorf("%w: %s must be a non-empty JSON schema", ErrInvalidConfig, fieldName)
 	}
 	schemautil.LowercaseTypes(schemaMap)
+	schemautil.DropNullableRefSiblings(schemaMap)
 	if _, hasType := schemaMap["type"]; !hasType {
 		if _, hasProps := schemaMap["properties"]; hasProps {
 			schemaMap["type"] = "object"
 		}
 	}
+	// Moving first keeps a keyword Claude rejects, such as not, out of the
+	// anyOf that a nullable schema can become.
 	moveUnsupportedSchemaKeywords(schemaMap)
+	schemautil.Walk(schemaMap, splitNullableAllOf)
+	schemautil.NullableToJSONSchema(schemaMap)
 	schemautil.Walk(schemaMap, normalizeOutputSchemaObject)
 	if rootType, _ := schemaMap["type"].(string); rootType == "object" {
 		return schemaMap, false, nil
@@ -145,6 +158,27 @@ func buildOutputFormatSchema(cfg *genai.GenerateContentConfig) (map[string]any, 
 	return wrapped, true, nil
 }
 
+// splitNullableAllOf moves the constraints of a nullable schema with allOf into
+// an anyOf with a null branch. NullableToJSONSchema would leave the type beside
+// that anyOf, which Claude rejects.
+func splitNullableAllOf(schema map[string]any) {
+	_, hasAllOf := schema["allOf"]
+	if nullable, _ := schema["nullable"].(bool); !nullable || !hasAllOf {
+		return
+	}
+	delete(schema, "nullable")
+	constraints := map[string]any{}
+	for key, value := range schema {
+		switch key {
+		case "title", "description", "default", "$defs", "definitions":
+		default:
+			constraints[key] = value
+			delete(schema, key)
+		}
+	}
+	schema["anyOf"] = []any{constraints, map[string]any{"type": "null"}}
+}
+
 func rewriteWrappedSchemaRef(schema map[string]any) {
 	ref, _ := schema["$ref"].(string)
 	switch {
@@ -162,8 +196,10 @@ func rewriteWrappedSchemaRef(schema map[string]any) {
 // accepts in output_config.format. It is supportedSchemaKeys from
 // anthropic-sdk-go's schemautil.go without "oneOf", plus "default" and
 // "definitions", following
-// https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations.
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations,
+// and "nullable", which buildOutputFormatSchema rewrites afterwards.
 var supportedOutputSchemaKeywords = map[string]bool{
+	"nullable":             true,
 	"$ref":                 true,
 	"$defs":                true,
 	"definitions":          true,
@@ -204,9 +240,10 @@ var supportedOutputSchemaFormats = map[string]bool{
 // the constraint. A format outside supportedOutputSchemaFormats, a minItems
 // other than 0 or 1, and an items array (the tuple form) are moved the same
 // way. oneOf becomes anyOf when the schema has no anyOf, and is moved
-// otherwise. On a schema with $ref the rejected keywords are dropped without a
-// note, as anthropic-sdk-go does, so no description is added beside a
-// reference.
+// otherwise. nullable is moved when allOf is beside a keyword that holds
+// subschemas, because the anyOf it needs would break a $ref into those. On a
+// schema with $ref the rejected keywords are dropped without a note, as
+// anthropic-sdk-go does, so no description is added beside a reference.
 //
 // This follows the keyword step of transformSchema in anthropic-sdk-go,
 // except that default and definitions are kept, supported keywords beside a
@@ -241,6 +278,14 @@ func moveUnsupportedSchemaKeywords(schema map[string]any) {
 	if v, ok := schema["items"].([]any); ok {
 		moved["items"] = v
 		delete(schema, "items")
+	}
+	if _, hasAllOf := schema["allOf"]; hasAllOf && schema["nullable"] == true {
+		for _, k := range []string{"properties", "items"} {
+			if _, ok := schema[k].(map[string]any); ok {
+				moved["nullable"] = true
+				delete(schema, "nullable")
+			}
+		}
 	}
 
 	// Recurse only where a keyword holds subschemas. The keys of properties and
@@ -293,7 +338,8 @@ func formatSchemaKeywordValue(v any) string {
 }
 
 func normalizeOutputSchemaObject(schema map[string]any) {
-	if schema["type"] != "object" {
+	types, _ := schema["type"].([]any)
+	if schema["type"] != "object" && !slices.Contains(types, "object") {
 		return
 	}
 	if _, ok := schema["properties"]; !ok {

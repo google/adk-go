@@ -16,7 +16,6 @@
 package console
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,8 +26,10 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/ergochat/readline"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -45,6 +46,7 @@ import (
 type consoleConfig struct {
 	streamingMode       agent.StreamingMode
 	streamingModeString string // command-line param to be converted to agent.StreamingMode
+	showThoughts        bool
 	otelToCloud         bool
 	shutdownTimeout     time.Duration
 }
@@ -53,6 +55,9 @@ type consoleConfig struct {
 type consoleLauncher struct {
 	flags  *flag.FlagSet  // flags are used to parse command-line arguments
 	config *consoleConfig // config contains parsed command-line parameters
+	// terminal, when set, stands in for a process terminal on stdin and
+	// stdout, so tests can drive line editing without a TTY.
+	terminal *readline.Config
 }
 
 // NewLauncher creates new console launcher
@@ -62,6 +67,7 @@ func NewLauncher() launcher.SubLauncher {
 	fs := flag.NewFlagSet("console", flag.ContinueOnError)
 	fs.StringVar(&config.streamingModeString, "streaming_mode", "",
 		fmt.Sprintf("defines streaming mode (%s|%s)", agent.StreamingModeNone, agent.StreamingModeSSE))
+	fs.BoolVar(&config.showThoughts, "show-thoughts", false, "Display reasoning summaries returned by the model.")
 	fs.DurationVar(&config.shutdownTimeout, "shutdown-timeout", 2*time.Second, "Console shutdown timeout (i.e. '10s', '2m' - see time.ParseDuration for details) - for waiting for active requests to finish during shutdown")
 	fs.BoolVar(&config.otelToCloud, "otel_to_cloud", false, "Enables OpenTelemetry export to GCP: telemetry.googleapis.com. When not set, a telemetry.WithOtelToCloud option in launcher.Config.TelemetryOptions decides. See adk-go/telemetry package for details about supported options, credentials and environment variables.")
 	return &consoleLauncher{config: config, flags: fs}
@@ -69,7 +75,9 @@ func NewLauncher() launcher.SubLauncher {
 
 // Run implements launcher.SubLauncher. It starts the console interaction loop.
 func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) error {
-	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
+	// SIGTERM is caught too so the deferred cleanup runs and the terminal
+	// is never left in raw mode.
+	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
 	telemetry, err := telemetry.InitAndSetGlobalOtelProviders(ctx, config, l.config.otelToCloud)
@@ -117,26 +125,19 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 		return fmt.Errorf("failed to create runner: %v", err)
 	}
 
-	inputChan := make(chan string)
-	readErrChan := make(chan error, 1)
-
-	go func() {
-		reader := bufio.NewReader(os.Stdin)
-		for {
-			userInput, err := reader.ReadString('\n')
-			if len(userInput) > 0 && (err == nil || errors.Is(err, io.EOF)) {
-				inputChan <- userInput
-			}
-			if err != nil {
-				readErrChan <- err
-				return
-			}
+	input, err := newConsoleInput(l.terminal)
+	if err != nil {
+		return fmt.Errorf("failed to set up console input: %w", err)
+	}
+	defer func() {
+		if err := input.close(); err != nil {
+			log.Printf("restoring the terminal failed: %v", err)
 		}
 	}()
 	// Print an initial newline to work around PTY/exec buffering issues in some environments.
 	fmt.Println()
 
-	fmt.Print("\nUser -> ")
+	input.prompt("\nUser -> ")
 
 	// Resolve "auto" streaming mode once per session (stdout TTY-ness doesn't change).
 	defaultStreamingMode := l.config.streamingMode
@@ -162,13 +163,19 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 		select {
 		case <-ctx.Done():
 			return nil
-		case err := <-readErrChan:
+		case err := <-input.errs:
+			if errors.Is(err, readline.ErrInterrupt) {
+				// Ctrl-C at the prompt. The terminal is in raw mode while
+				// readline waits for a line, so Ctrl-C arrives as a key
+				// rather than as SIGINT; end the session as SIGINT does.
+				return nil
+			}
 			if errors.Is(err, io.EOF) {
 				fmt.Println("\nEOF detected, exiting...")
 				return nil
 			}
 			log.Fatal(err)
-		case userInput := <-inputChan:
+		case userInput := <-input.lines:
 			// Drop the line terminator the reader keeps, so the message
 			// matches what the web UI submits (no trailing newline).
 			userInput = strings.TrimRight(userInput, "\r\n")
@@ -182,6 +189,7 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 				pendingResponses = append(pendingResponses, buildInterruptResponse(current, userInput))
 				if len(pendingInterrupts) > 0 {
 					renderInterruptPrompt(pendingInterrupts[0])
+					input.prompt("User -> ")
 					continue
 				}
 				// All answers collected. Bundle every
@@ -205,9 +213,11 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 				streamingMode = defaultStreamingMode
 			}
 
-			fmt.Print("\nAgent -> ")
-			streamed := make(map[streamKey]string)
-			printedContent := false
+			var reply consoleReply
+			if !l.config.showThoughts {
+				reply.startLine(answerLabel)
+			}
+			answers, thoughts := make(replayBuffers), make(replayBuffers)
 			var finalOutput any
 			var collectedEvents []*session.Event
 			for event, err := range r.Run(ctx, userID, sess.ID(), userMsg, agent.RunConfig{
@@ -237,42 +247,31 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 						continue
 					}
 
-					var text strings.Builder
-					for _, p := range event.LLMResponse.Content.Parts {
-						if p != nil {
-							text.WriteString(p.Text)
+					parts := event.Content.Parts
+					stream := replyStream{branch: event.Branch, author: event.Author}
+					if event.NodeInfo != nil {
+						stream.nodePath = event.NodeInfo.Path
+					}
+					var skipAnswer, skipThought int
+					if streamingMode == agent.StreamingModeSSE {
+						skipAnswer = answers.replayedBytes(stream, parts, false, event.Partial)
+						if l.config.showThoughts {
+							skipThought = thoughts.replayedBytes(stream, parts, true, event.Partial)
 						}
 					}
-					if text.String() != "" {
-						printedContent = true
+					for _, p := range parts {
+						if p == nil {
+							continue
+						}
+						if !p.Thought {
+							reply.printText(stream, answerLabel, p.Text, &skipAnswer)
+						} else if l.config.showThoughts {
+							reply.printText(stream, thoughtLabel, p.Text, &skipThought)
+						}
 					}
-
-					if streamingMode != agent.StreamingModeSSE {
-						fmt.Print(text.String())
-						continue
+					if !event.Partial && reply.line == thoughtLabel && reply.lineStream == stream {
+						reply.line = ""
 					}
-
-					// In SSE mode, always print partial responses and capture them.
-					key := streamKey{author: event.Author, branch: event.Branch}
-					if event.Partial {
-						fmt.Print(text.String())
-						streamed[key] += text.String()
-						continue
-					}
-
-					// An event without text, such as a tool call or its result,
-					// has nothing to print and does not end a stream.
-					if text.Len() == 0 {
-						continue
-					}
-
-					// A complete response repeats the text of the partial ones
-					// before it, whether or not it also calls a tool, so only
-					// print it if it doesn't match the captured text.
-					if text.String() != streamed[key] {
-						fmt.Print(text.String())
-					}
-					delete(streamed, key)
 				}
 			}
 
@@ -283,23 +282,89 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 			if len(pendingInterrupts) > 0 {
 				fmt.Println()
 				renderInterruptPrompt(pendingInterrupts[0])
+				input.prompt("User -> ")
 				continue
 			}
 			// A workflow whose terminal node returns a value rather than
 			// model content streams no text; surface that result so the
 			// turn isn't silent.
-			if !printedContent && finalOutput != nil {
+			if !reply.printedAnswer && finalOutput != nil {
+				reply.startLine(answerLabel)
 				fmt.Print(renderOutput(finalOutput))
 			}
-			fmt.Print("\nUser -> ")
+			input.prompt("\nUser -> ")
 		}
 	}
 }
 
-// streamKey identifies whose partial responses belong together. Agents that run
-// in parallel interleave their events, so one turn can hold several streams.
-type streamKey struct {
-	author, branch string
+const (
+	answerLabel  = "Agent -> "
+	thoughtLabel = "Thought: "
+)
+
+type consoleReply struct {
+	line          string
+	lineStream    replyStream
+	printedAnswer bool
+}
+
+func (r *consoleReply) startLine(label string) {
+	if r.line != label {
+		fmt.Print("\n", label)
+		r.line = label
+	}
+}
+
+func (r *consoleReply) printText(stream replyStream, label, text string, skip *int) {
+	n := min(*skip, len(text))
+	*skip -= n
+	if n == len(text) {
+		return
+	}
+	r.startLine(label)
+	r.lineStream = stream
+	fmt.Print(text[n:])
+	if label == answerLabel {
+		r.printedAnswer = true
+	}
+}
+
+type replyStream struct {
+	branch, author, nodePath string
+}
+
+type replayBuffers map[replyStream]*strings.Builder
+
+// A final snapshot can regroup partials and append text. Match each kind's
+// raw prefix before printing so the part boundaries do not affect replay.
+func (buffers replayBuffers) replayedBytes(stream replyStream, parts []*genai.Part, thought, partial bool) int {
+	streamed := buffers[stream]
+	if streamed == nil {
+		if !partial {
+			return 0
+		}
+		streamed = new(strings.Builder)
+		buffers[stream] = streamed
+	}
+	var final strings.Builder
+	dst := &final
+	if partial {
+		dst = streamed
+	}
+	for _, p := range parts {
+		if p != nil && p.Thought == thought {
+			dst.WriteString(p.Text)
+		}
+	}
+	if partial {
+		return 0
+	}
+	prefix := streamed.String()
+	delete(buffers, stream)
+	if strings.HasPrefix(final.String(), prefix) {
+		return len(prefix)
+	}
+	return 0
 }
 
 // renderOutput formats a node's Output value for the console: strings

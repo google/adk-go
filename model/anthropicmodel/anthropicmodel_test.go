@@ -2137,6 +2137,60 @@ func TestExtendedThinkingAndEffort(t *testing.T) {
 	})
 }
 
+func TestThinkingBudgetZeroByModel(t *testing.T) {
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		lastBody = nil
+		_ = json.Unmarshal(data, &lastBody)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_tz","type":"message","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"42"}],"usage":{"input_tokens":10,"output_tokens":2}}`)
+	}))
+	defer srv.Close()
+
+	tests := []struct {
+		name         string
+		model        string
+		requestModel string
+		want         string
+	}{
+		{name: "sonnet_5_5", model: "claude-sonnet-5-5", want: "between_tools"},
+		{name: "sonnet_5_5_versioned", model: "claude-sonnet-5-5@20260928", want: "between_tools"},
+		{name: "request_overrides_to_sonnet_5_5", model: "claude-haiku-5-5", requestModel: "claude-sonnet-5-5", want: "between_tools"},
+		{name: "request_overrides_from_sonnet_5_5", model: "claude-sonnet-5-5", requestModel: "claude-haiku-5-5", want: "disabled"},
+		{name: "opus_5_5", model: "claude-opus-5-5", want: "disabled"},
+		{name: "sonnet_5_6", model: "claude-sonnet-5-6", want: "disabled"},
+		{name: "sonnet_5", model: "claude-sonnet-5", want: "disabled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lastBody = nil
+			m, err := anthropicmodel.NewModel(t.Context(), tt.model, anthropicmodel.ClientConfig{
+				APIKey:  "test-key",
+				BaseURL: srv.URL,
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+
+			zero := int32(0)
+			for _, err := range m.GenerateContent(t.Context(), &model.LLMRequest{
+				Model:    tt.requestModel,
+				Contents: genai.Text("q"),
+				Config:   &genai.GenerateContentConfig{ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: &zero}},
+			}, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+			if diff := cmp.Diff(any(map[string]any{"type": tt.want}), lastBody["thinking"]); diff != "" {
+				t.Errorf("thinking mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestEmptyThinkingBlockRoundTrip covers issue #2463: a thinking block with
 // empty text and only a signature must replay as a thinking block, not as
 // redacted_thinking, while a genuine redacted_thinking block — and a signed
@@ -3828,7 +3882,7 @@ func TestOutputSchemaUnsupportedKeywordsMovedToDescription(t *testing.T) {
 				"type": "object",
 				"properties": {
 					"label": {"type": "string", "enum": ["spam", "ham"], "description": "{format: enum}"},
-					"note": {"type": "string", "description": "{nullable: true}"},
+					"note": {"type": ["string", "null"]},
 					"probability": {"type": "number", "description": "Confidence in the label.\n\n{maximum: 1, minimum: 0}"},
 					"tags": {
 						"type": "array",
@@ -3839,6 +3893,118 @@ func TestOutputSchemaUnsupportedKeywordsMovedToDescription(t *testing.T) {
 				"required": ["label", "probability"],
 				"additionalProperties": false,
 				"description": "{propertyOrdering: [\"label\",\"probability\"]}"
+			}`,
+		},
+		{
+			name: "nullable_properties",
+			cfg: &genai.GenerateContentConfig{
+				ResponseJsonSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"address": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"city": map[string]any{"type": "string"}},
+							"nullable":   true,
+						},
+						"color": map[string]any{"type": "string", "enum": []any{"red"}, "nullable": true},
+						"id":    map[string]any{"oneOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "integer"}}, "nullable": true},
+						"name":  map[string]any{"type": "string", "not": map[string]any{"const": ""}, "nullable": true},
+						"owner": map[string]any{"$ref": "#/$defs/Owner", "nullable": true},
+						"tag":   map[string]any{"type": "string", "nullable": false},
+					},
+					"$defs": map[string]any{"Owner": map[string]any{"type": "string"}},
+				},
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"address": {"type": ["object", "null"], "properties": {"city": {"type": "string"}}, "additionalProperties": false},
+					"color": {"type": ["string", "null"], "enum": ["red", null]},
+					"id": {"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]},
+					"name": {"type": ["string", "null"], "description": "{not: {\"const\":\"\"}}"},
+					"owner": {"anyOf": [{"$ref": "#/$defs/Owner"}, {"type": "null"}]},
+					"tag": {"type": "string"}
+				},
+				"additionalProperties": false,
+				"$defs": {"Owner": {"type": "string"}}
+			}`,
+		},
+		{
+			// Claude rejects anyOf beside type or properties.
+			name: "nullable_without_anyOf_beside_type",
+			cfg: &genai.GenerateContentConfig{
+				ResponseJsonSchema: json.RawMessage(`{
+					"type": "object",
+					"properties": {
+						"color": {"type": "string", "description": "d", "default": "red", "allOf": [{"$ref": "#/$defs/Color"}], "nullable": true},
+						"fixed": {"type": "string", "const": "a", "enum": ["a", "b"], "nullable": true},
+						"owner": {"type": "object", "$ref": "#/$defs/Owner", "nullable": true},
+						"untyped": {"allOf": [{"$ref": "#/$defs/Color"}], "nullable": true},
+						"required": {"type": "string", "allOf": [{"$ref": "#/$defs/Color"}], "nullable": false},
+						"place": {"type": "object", "properties": {"city": {"type": "string"}}, "allOf": [{"$ref": "#/$defs/Owner"}]},
+						"address": {"type": "object", "properties": {"city": {"type": "string"}}, "allOf": [{"$ref": "#/$defs/Owner"}], "nullable": true},
+						"tags": {"type": "array", "items": {"type": "string"}, "allOf": [{"$ref": "#/$defs/Tags"}], "nullable": true},
+						"city": {"$ref": "#/properties/address/properties/city"}
+					},
+					"$defs": {
+						"Color": {"type": "string"},
+						"Owner": {"type": "object", "properties": {"name": {"type": "string"}}},
+						"Tags": {"type": "array"}
+					}
+				}`),
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"color": {"description": "d", "default": "red", "anyOf": [{"type": "string", "allOf": [{"$ref": "#/$defs/Color"}]}, {"type": "null"}]},
+					"fixed": {"type": ["string", "null"], "enum": ["a", null]},
+					"owner": {"anyOf": [{"$ref": "#/$defs/Owner"}, {"type": "null"}]},
+					"untyped": {"anyOf": [{"allOf": [{"$ref": "#/$defs/Color"}]}, {"type": "null"}]},
+					"required": {"type": "string", "allOf": [{"$ref": "#/$defs/Color"}]},
+					"place": {"type": "object", "properties": {"city": {"type": "string"}}, "additionalProperties": false, "allOf": [{"$ref": "#/$defs/Owner"}]},
+					"address": {"type": "object", "properties": {"city": {"type": "string"}}, "additionalProperties": false, "allOf": [{"$ref": "#/$defs/Owner"}], "description": "{nullable: true}"},
+					"tags": {"type": "array", "items": {"type": "string"}, "allOf": [{"$ref": "#/$defs/Tags"}], "description": "{nullable: true}"},
+					"city": {"$ref": "#/properties/address/properties/city"}
+				},
+				"additionalProperties": false,
+				"$defs": {
+					"Color": {"type": "string"},
+					"Owner": {"type": "object", "properties": {"name": {"type": "string"}}, "additionalProperties": false},
+					"Tags": {"type": "array"}
+				}
+			}`,
+		},
+		{
+			name: "nullable_allOf_root_wrapped",
+			cfg: &genai.GenerateContentConfig{
+				ResponseJsonSchema: json.RawMessage(`{"type": "string", "allOf": [{"$ref": "#/$defs/Color"}], "nullable": true, "$defs": {"Color": {"type": "string"}}}`),
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"result": {"anyOf": [{"type": "string", "allOf": [{"$ref": "#/$defs/Color"}]}, {"type": "null"}]}
+				},
+				"required": ["result"],
+				"additionalProperties": false,
+				"$defs": {"Color": {"type": "string"}}
+			}`,
+		},
+		{
+			name: "nullable_root_wrapped",
+			cfg: &genai.GenerateContentConfig{
+				ResponseSchema: &genai.Schema{
+					Type:       genai.TypeObject,
+					Nullable:   new(true),
+					Properties: map[string]*genai.Schema{"city": {Type: genai.TypeString}},
+				},
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"result": {"type": ["object", "null"], "properties": {"city": {"type": "string"}}, "additionalProperties": false}
+				},
+				"required": ["result"],
+				"additionalProperties": false
 			}`,
 		},
 		{
