@@ -460,6 +460,12 @@ func TestContentsRequestProcessor_IncludeContentsNone_SubmittedToolResult(t *tes
 	orphan := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
 		FunctionResponse: &genai.FunctionResponse{ID: "no-such-call", Name: "long_job", Response: map[string]any{"status": "done"}},
 	}}}
+	call2 := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "call-2", Name: "long_job", Args: map[string]any{}},
+	}}}
+	result2 := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-2", Name: "long_job", Response: map[string]any{"status": "done"}},
+	}}}
 	question := genai.NewContentFromText("is it done yet?", genai.RoleUser)
 	notYet := genai.NewContentFromText("not yet", genai.RoleModel)
 	earlier := genai.NewContentFromText("hello", genai.RoleUser)
@@ -536,6 +542,16 @@ func TestContentsRequestProcessor_IncludeContentsNone_SubmittedToolResult(t *tes
 				ev(agentName, result),
 			},
 			want: []*genai.Content{start, call, result},
+		},
+		{
+			name: "results for calls from two turns in one message",
+			events: []*session.Event{
+				ev("user", earlier), ev(agentName, earlierReply),
+				ev("user", start), ev(agentName, call), ev(agentName, notYet),
+				ev("user", question), ev(agentName, call2), ev(agentName, notYet),
+				ev("user", &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{result.Parts[0], result2.Parts[0]}}),
+			},
+			want: []*genai.Content{start, notYet, question, call, result, call2, result2},
 		},
 		{
 			name:   "result with no call stays out of the anchor search",
@@ -2626,7 +2642,22 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 			wantErr: "no function call event found",
 		},
 		{
-			name: "Responses for different function call events remain an error",
+			name: "Response with a filtered matching call between other responses remains an error",
+			events: []*session.Event{
+				{Author: agentName, IsolationScope: "task", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncPlan, "model")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcOther, "model")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Working", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{FunctionResponse: frOther},
+					{FunctionResponse: frBasic},
+					{FunctionResponse: frAsyncPlanFinal},
+				}}}},
+			},
+			wantErr: `last response event answers call "call_123", which the agent does not see`,
+		},
+		{
+			name: "Responses for different function call events pair with their calls",
 			events: []*session.Event{
 				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Run both", "user")}},
 				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
@@ -2637,7 +2668,13 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 					{FunctionResponse: frOther},
 				}}}},
 			},
-			wantErr: "validation failed: last response event has IDs not in the matching call event",
+			want: []*genai.Content{
+				genai.NewContentFromText("Run both", "user"),
+				NewContentFromFunctionCall(fcBasic, "model"),
+				NewContentFromFunctionResponse(frBasic, "user"),
+				NewContentFromFunctionCall(fcOther, "model"),
+				NewContentFromFunctionResponse(frOther, "user"),
+			},
 		},
 	}
 
@@ -2689,6 +2726,9 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 				}
 			}
 
+			if tc.wantErr != "" {
+				t.Fatal("ContentsRequestProcessor succeeded; expected an error")
+			}
 			got := req.Contents
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest.Contents mismatch (-want +got):\n%s", diff)
