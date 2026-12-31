@@ -192,13 +192,11 @@ func TestH2CStalledPrefaceTimesOut(t *testing.T) {
 				t.Fatalf("SetReadDeadline() failed: %v", err)
 			}
 
-			var buf [1]byte
-			n, err := conn.Read(buf[:])
-			if err == nil {
-				t.Fatalf("Read() unexpectedly succeeded with %d byte(s), want server close", n)
-			}
+			// Drain until close: net/http may send an HTTP 400 response before
+			// closing a timed-out partial request.
+			data, err := io.ReadAll(conn)
 			if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
-				t.Fatalf("connection was still open after %v (err = %v), want server to reap it on --read-timeout", waitLimit, err)
+				t.Fatalf("connection was still open after %v (read %d byte(s), err = %v), want server to reap it on --read-timeout", waitLimit, len(data), err)
 			}
 		})
 	}
