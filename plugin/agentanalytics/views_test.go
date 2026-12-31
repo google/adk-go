@@ -3705,8 +3705,8 @@ func TestEvalViewDefinitions_ColumnsAndSQLStructure(t *testing.T) {
 		}
 	}
 
-	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 25365, "32ce0251fb33859eb6ce46097cfd56f8f09342ff6030292ba95d46e0e89cbf39")
-	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 23929, "e45ea2f052bc3574ef813564bc3674550a4af36e7a12c3fe1cbbb2c9ac99b8b6")
+	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 25513, "19d6f1220e6ab9dfd53486ce039e5ecb92292f53e2ea963c822ef912ae3ab75b")
+	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 24077, "f8f8e23727143e3a8b9b237a666678f6a07cb7d96a4f1002c1c03a6dc3089be7")
 
 	if !strings.Contains(sessionDef.Query, "session_rollup AS (") {
 		t.Error("v_eval_session missing session_rollup CTE")
@@ -3840,43 +3840,43 @@ func TestEvalViewDefinitions_PayloadColumnDenylistProjection(t *testing.T) {
 	}{
 		{
 			name:              "default",
-			wantSessionLen:    25365,
-			wantSessionSHA256: "32ce0251fb33859eb6ce46097cfd56f8f09342ff6030292ba95d46e0e89cbf39",
-			wantTurnLen:       23929,
-			wantTurnSHA256:    "e45ea2f052bc3574ef813564bc3674550a4af36e7a12c3fe1cbbb2c9ac99b8b6",
+			wantSessionLen:    25513,
+			wantSessionSHA256: "19d6f1220e6ab9dfd53486ce039e5ecb92292f53e2ea963c822ef912ae3ab75b",
+			wantTurnLen:       24077,
+			wantTurnSHA256:    "f8f8e23727143e3a8b9b237a666678f6a07cb7d96a4f1002c1c03a6dc3089be7",
 		},
 		{
 			name:              "deny content_parts",
 			denylist:          []string{columnContentParts},
-			wantSessionLen:    25478,
-			wantSessionSHA256: "52d7927182a7e4ffc1a9719d8085ce8ac4428de498d4a78081c65ebcb9fd30c3",
-			wantTurnLen:       24042,
-			wantTurnSHA256:    "f250687811d1be0035bca196f12bd6d6cc6c5e9e3d0ec5b1d99f8f88a4170a46",
+			wantSessionLen:    25626,
+			wantSessionSHA256: "e589197b65f0a0ff5580e1cbf89d2db29fea10d551af1685636d62818910db20",
+			wantTurnLen:       24190,
+			wantTurnSHA256:    "969db328d4f82aa8749db9546b9a8193f2614f26132e62d18a2fae4ee367792c",
 		},
 		{
 			name:              "deny attributes",
 			denylist:          []string{columnAttributes},
-			wantSessionLen:    25387,
-			wantSessionSHA256: "fbb04e0741dc5be468376ff2b3094690d11ebf9e5b2c777ca28487e91a7886d5",
-			wantTurnLen:       23951,
-			wantTurnSHA256:    "7d041751ca8939b3dabe486b4c1dd3aecee82ceaf6aec8f7ab01617e53b6636a",
+			wantSessionLen:    25535,
+			wantSessionSHA256: "87461eb1f90a90c470f7d6ad90f63b798cb99db86ad506b1a7ac88d310d8553c",
+			wantTurnLen:       24099,
+			wantTurnSHA256:    "b46a6381e88513dacccc0632eea9ed524309c81440dd20b20aad97f20c964001",
 		},
 		{
 			name:              "deny latency_ms",
 			denylist:          []string{columnLatencyMS},
-			wantSessionLen:    25387,
-			wantSessionSHA256: "846e94827c80c3d4edd1519d0b84dccd69aa5b51b8a8c004db6ddfefaf6124b6",
-			wantTurnLen:       23951,
-			wantTurnSHA256:    "7c6bc41993a00622b2fdfb0435d01dccf97133f1f44780bfe75e0a34eff7b1c9",
+			wantSessionLen:    25535,
+			wantSessionSHA256: "fa35298113208a393c41827c3fbfc9f7dfa7adb1f77d20c1c9f76c00a2f7496a",
+			wantTurnLen:       24099,
+			wantTurnSHA256:    "1a242783c70890b7bdb1e68bdd6796ce3b5b46ba9d54649441c497a407fb22ed",
 		},
 		{
 			name:              "deny all three with custom ViewPrefix",
 			viewPrefix:        "custom_p",
 			denylist:          []string{columnContentParts, columnAttributes, columnLatencyMS},
-			wantSessionLen:    25529,
-			wantSessionSHA256: "55b1b0ec889b55b6a5aed6a2fb8e47afea84c0b1cac22e75bf2410c0a4e8e9b9",
-			wantTurnLen:       24093,
-			wantTurnSHA256:    "65a12728273b4263cb3ddb00c1c62809816c3a463328820cf599d0d66fc968a8",
+			wantSessionLen:    25677,
+			wantSessionSHA256: "181fb777cb322e2dcc9b92eecee116114362b412eec15a092ddfde1475ce7f1c",
+			wantTurnLen:       24241,
+			wantTurnSHA256:    "41c65dac3e4a06ea9f8cc7340c8ba469323fff506c96cc97b983bad8030038e2",
 		},
 	}
 
@@ -3960,19 +3960,19 @@ func TestViewAndEvalViewDefinitions_TableNameUnicodeAndControlChars(t *testing.T
 			name:              "ASCII space",
 			tableName:         "table 01",
 			wantEvalSHA:       true,
-			wantSessionLen:    25372,
-			wantSessionSHA256: "63781f2cbbfefd0cc6746c1ad1738435c9f2b6576b4aa238b703ad614db25993",
-			wantTurnLen:       23936,
-			wantTurnSHA256:    "292b6b3208e56ada168ba4b58f7fd525f7e4196a8d80d078aa2e4ce60a8d5804",
+			wantSessionLen:    25520,
+			wantSessionSHA256: "5ecae5f3091c99a75fe25a9f74b86e6ff2f432475bd8776d281bda89886a6a50",
+			wantTurnLen:       24084,
+			wantTurnSHA256:    "f9afdc567d83310fc9649cf8a2009a7076a62aeb87983646a688eab9bec59b99",
 		},
 		{
 			name:              "Unicode Zs NO-BREAK SPACE",
 			tableName:         "table\u00a001",
 			wantEvalSHA:       true,
-			wantSessionLen:    25373,
-			wantSessionSHA256: "d512c0865ae0d5b6310ea22aa43f702828513e73ff0c40ce35de1a9dc9f70456",
-			wantTurnLen:       23937,
-			wantTurnSHA256:    "7d0e1d0c7fb3cca8531205bf5cc0b5547985a9ff29db73fd0d2e4320eaf6d6ea",
+			wantSessionLen:    25521,
+			wantSessionSHA256: "34049535a17bfd5846d7eb21dad5603a04e2c4a00899c461b257048ed3ff869e",
+			wantTurnLen:       24085,
+			wantTurnSHA256:    "c0c4b2e632adfba9af3d105b51a82f45555f8fdd0bbcbbc271769faf6f8d3d92",
 		},
 		{
 			name:      "Unicode Zs EM SPACE",
@@ -6714,6 +6714,117 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 		}
 	})
 
+	t.Run("hitl_requests_are_not_tool_calls", func(t *testing.T) {
+		const custom = "adk_request_input_custom"
+		row := func(n int, kind, name string) map[string]any {
+			content := "{}"
+			if name != "" {
+				content = fmt.Sprintf(`{"tool":%q,"args":{}}`, name)
+			}
+			return map[string]any{
+				"session_id": "s", "invocation_id": "i", "user_id": "u", "agent": "helper",
+				"timestamp": time.Unix(int64(n), 0), "event_id": strconv.Itoa(n), "event_type": kind,
+				columnContent: content,
+			}
+		}
+		single := []map[string]any{
+			row(0, EventToolStarting, "adk_request_credential"),
+			row(1, EventHITLCredentialRequest, "adk_request_credential"),
+			// Three attempts to get confirmation must not trigger the tool loop detector.
+			row(2, EventToolStarting, "adk_request_confirmation"),
+			row(3, EventToolStarting, "adk_request_confirmation"),
+			row(4, EventToolStarting, "adk_request_confirmation"),
+			row(5, EventHITLConfirmationRequest, "adk_request_confirmation"),
+			row(6, EventToolStarting, "adk_request_input"),
+			row(7, EventHITLInputRequest, "adk_request_input"),
+			row(8, EventToolStarting, "transfer_to_agent"),
+			row(9, EventToolCompleted, "transfer_to_agent"),
+			row(10, EventToolStarting, custom),
+		}
+
+		for _, def := range defaultDefs {
+			check := func(input []map[string]any, wantCount, wantRun int64, wantLoop bool) evalViewExecResultRow {
+				t.Helper()
+				got := executeEvalViewSQL(t, def.Query, input)
+				if len(got) != 1 {
+					t.Fatalf("%s returned %d rows, want 1", def.Name, len(got))
+				}
+				r := got[0]
+				if r.ToolCallCount != wantCount || r.MaxConsecutiveIdenticalToolCalls != wantRun || r.HasToolLoop != wantLoop {
+					t.Errorf("%s tool metrics = (%d, %d, %v), want (%d, %d, %v)",
+						def.Name, r.ToolCallCount, r.MaxConsecutiveIdenticalToolCalls, r.HasToolLoop, wantCount, wantRun, wantLoop)
+				}
+				return r
+			}
+			r := check(single, 1, 1, false)
+			if !slices.Equal(r.DistinctToolsUsed, []string{custom}) {
+				t.Errorf("%s should report only the custom tool, got %d distinct tools", def.Name, len(r.DistinctToolsUsed))
+			}
+			turns, _ := r.Trace["turns"].([]any)
+			if len(turns) != 1 {
+				t.Fatalf("%s returned %d turns, want 1", def.Name, len(turns))
+			}
+			turn, _ := turns[0].(map[string]any)
+			events, _ := turn["events"].([]any)
+			want := []string{"adk_request_credential", "adk_request_confirmation", "adk_request_input", custom}
+			if len(events) != len(want) {
+				t.Fatalf("%s returned %d trace events, want %d", def.Name, len(events), len(want))
+			}
+			for i, name := range want {
+				event, _ := events[i].(map[string]any)
+				content, _ := event["content"].(map[string]any)
+				wantParts := []any{map[string]any{
+					"function_call": map[string]any{"name": name, "args": map[string]any{}},
+				}}
+				if !cmp.Equal(content["parts"], wantParts) {
+					t.Errorf("%s event %d has the wrong function call", def.Name, i)
+				}
+			}
+			// A helper start alone doesn't pause the turn.
+			check([]map[string]any{
+				row(0, EventToolStarting, custom),
+				row(1, EventToolStarting, "adk_request_input"),
+				row(2, EventToolStarting, custom),
+				row(3, EventToolStarting, custom),
+			}, 3, 3, true)
+
+			for _, req := range []struct{ kind, name string }{
+				{EventHITLCredentialRequest, "adk_request_credential"},
+				{EventHITLConfirmationRequest, "adk_request_confirmation"},
+				{EventHITLInputRequest, "adk_request_input"},
+			} {
+				calls := []map[string]any{
+					row(0, EventToolStarting, "check_order"),
+					row(1, EventToolStarting, req.name),
+					row(2, req.kind, req.name),
+					row(3, EventToolStarting, "check_order"),
+					row(4, EventToolStarting, req.name),
+					row(5, req.kind, req.name),
+					row(6, EventToolStarting, "check_order"),
+					row(7, EventToolStarting, "check_order"),
+					row(8, EventToolStarting, "check_order"),
+				}
+				check(calls[:7], 3, 1, false)
+				check(calls, 5, 3, true)
+			}
+
+			// Go counts starts and errors with no tool name, but reports no distinct name.
+			unnamed := check([]map[string]any{
+				row(0, EventToolStarting, ""),
+				row(1, EventToolError, ""),
+				row(2, EventToolError, custom),
+				row(3, EventToolError, "transfer_to_agent"),
+				row(4, EventToolError, "adk_request_input"),
+				row(5, EventToolError, "adk_request_confirmation"),
+				row(6, EventToolError, "adk_request_credential"),
+			}, 1, 1, false)
+			if unnamed.ToolErrorCount != 2 || len(unnamed.DistinctToolsUsed) != 0 {
+				t.Errorf("%s got %d tool errors and %d distinct tools, want 2 and 0",
+					def.Name, unnamed.ToolErrorCount, len(unnamed.DistinctToolsUsed))
+			}
+		}
+	})
+
 	t.Run("deduplicates_retried_event_id_and_preserves_empty_event_id_and_prefers_clean_copy", func(t *testing.T) {
 		lookupTool := &declaredTool{
 			fakeTool: fakeTool{name: "lookup_item", description: "Looks up an item"},
@@ -6902,7 +7013,9 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 				}
 				want = append(want, content("model", "text", "Done."))
 
-				// Ignored errors still count, but their truncation must not disqualify the trace.
+				// Count lookup and both unnamed errors. Framework errors do not count.
+				// None of the truncated rows below belong in the trace.
+				const wantErrors = 3
 				ignored := []string{
 					`{}`, `{"tool":""}`, `{"tool":"transfer_to_agent"}`, `{"tool":"adk_request_input"}`,
 					`{"tool":"adk_request_confirmation"}`, `{"tool":"adk_request_credential"}`,
@@ -6917,9 +7030,9 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 					if len(got) != 1 {
 						t.Fatalf("%s returned %d rows, want 1", def.Name, len(got))
 					}
-					if got[0].ToolCallCount != wantCalls || got[0].ToolErrorCount != int64(1+len(ignored)) {
+					if got[0].ToolCallCount != wantCalls || got[0].ToolErrorCount != wantErrors {
 						t.Errorf("%s: got %d calls and %d errors, want %d and %d",
-							def.Name, got[0].ToolCallCount, got[0].ToolErrorCount, wantCalls, 1+len(ignored))
+							def.Name, got[0].ToolCallCount, got[0].ToolErrorCount, wantCalls, wantErrors)
 					}
 					turns, _ := got[0].Trace["turns"].([]any)
 					if len(turns) != 1 {
