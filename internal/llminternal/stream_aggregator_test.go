@@ -1756,6 +1756,29 @@ func TestStreamedArrayOfStringsArgument(t *testing.T) {
 	}
 }
 
+// Gemini closes a container with a valueless path ending in [] or {}. For an
+// empty one that is the only chunk that names the argument.
+func TestStreamedEmptyContainerArguments(t *testing.T) {
+	args := streamFunctionCall(t, "create_order",
+		[]*genai.PartialArg{{JsonPath: "$.items[]"}},
+		[]*genai.PartialArg{{JsonPath: "$.meta{}"}},
+		[]*genai.PartialArg{{JsonPath: "$.nested.tags[]"}},
+		[]*genai.PartialArg{{JsonPath: "$.rows[1]", StringValue: "second"}},
+		[]*genai.PartialArg{{JsonPath: "$.rows[0]{}"}},
+		[]*genai.PartialArg{{JsonPath: "$.rows[]"}},
+		[]*genai.PartialArg{{JsonPath: "$.address.city", StringValue: "Pune"}},
+		[]*genai.PartialArg{{JsonPath: "$.address{}"}},
+		[]*genai.PartialArg{{JsonPath: "$.note", NULLValue: "NULL_VALUE"}},
+		[]*genai.PartialArg{{JsonPath: "$.note{}"}},
+		[]*genai.PartialArg{{JsonPath: "$[]"}},
+	)
+
+	want := `{"address":{"city":"Pune"},"items":[],"meta":{},"nested":{"tags":[]},"note":null,"rows":[{},"second"]}`
+	if args != want {
+		t.Errorf("assembled arguments\n got %s\nwant %s", args, want)
+	}
+}
+
 // Indices are positions, not arrival order: an element that arrives late keeps
 // the index the model gave it, and the gap it leaves stays null.
 func TestStreamedArrayArgumentKeepsIndexPositions(t *testing.T) {
@@ -2188,5 +2211,74 @@ func TestNamelessChunkWithOtherIDContinuesOpenCall(t *testing.T) {
 				t.Errorf("function call args mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// streamedPartialArgResponses returns one streamed function call whose single
+// string argument is sent in chunks of 200 bytes.
+func streamedPartialArgResponses(chunks int) []*genai.GenerateContentResponse {
+	responses := make([]*genai.GenerateContentResponse, chunks)
+	for i := range responses {
+		fc := &genai.FunctionCall{
+			PartialArgs:  []*genai.PartialArg{{JsonPath: "$.document", StringValue: strings.Repeat("x", 200)}},
+			WillContinue: new(i < chunks-1),
+		}
+		if i == 0 {
+			fc.Name, fc.ID = "write_document", "fc1"
+		}
+		responses[i] = &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{
+			Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: fc}}},
+		}}}
+	}
+	return responses
+}
+
+// TestStreamingResponseAggregatorDoesNotRecopyPartialArgs guards the streamed
+// string argument assembler against quadratic concatenation.
+func TestStreamingResponseAggregatorDoesNotRecopyPartialArgs(t *testing.T) {
+	bytesAllocated := func(chunks int) uint64 {
+		responses := streamedPartialArgResponses(chunks)
+		var least uint64
+		for range 3 {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			resp, err := aggregateStream(t.Context(), responses)
+			runtime.ReadMemStats(&after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args, ok := resp.Content.Parts[0].FunctionCall.Args["document"].(string)
+			if !ok || len(args) != chunks*200 {
+				t.Fatalf("aggregated document = %T len %d, want string len %d", resp.Content.Parts[0].FunctionCall.Args["document"], len(args), chunks*200)
+			}
+			if n := after.TotalAlloc - before.TotalAlloc; least == 0 || n < least {
+				least = n
+			}
+		}
+		return least
+	}
+	small, large := bytesAllocated(1000), bytesAllocated(2000)
+	if ratio := float64(large) / float64(small); ratio > 3.2 {
+		t.Errorf("doubling chunks multiplied allocation by %.1f (%d to %d), want about 2", ratio, small, large)
+	}
+}
+
+// TestStreamedPartialArgsSkipNilEntry pins that a nil PartialArg entry is
+// skipped, and a call with no arguments flushes no arguments.
+func TestStreamedPartialArgsSkipNilEntry(t *testing.T) {
+	got := functionCallsOf(aggregateParts(t, []*genai.Part{
+		fcPart(&genai.FunctionCall{Name: "write_document", ID: "fc1", WillContinue: new(true)}),
+		fcPart(&genai.FunctionCall{PartialArgs: []*genai.PartialArg{nil, {JsonPath: "$.document", StringValue: "hello"}}, WillContinue: new(true)}),
+		fcPart(&genai.FunctionCall{WillContinue: new(false)}),
+	}))
+	if len(got) != 1 || got[0].Args["document"] != "hello" {
+		t.Fatalf("aggregated calls = %+v, want one call with document=hello", got)
+	}
+	got = functionCallsOf(aggregateParts(t, []*genai.Part{
+		fcPart(&genai.FunctionCall{Name: "get_time", ID: "fc1", WillContinue: new(true)}),
+		fcPart(&genai.FunctionCall{WillContinue: new(false)}),
+	}))
+	if len(got) != 1 || len(got[0].Args) != 0 {
+		t.Fatalf("aggregated calls = %+v, want one call with no arguments", got)
 	}
 }

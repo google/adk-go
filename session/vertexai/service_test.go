@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/sessiontestsuite"
 
@@ -51,6 +52,24 @@ const (
 	UserID    = "test-user"
 )
 
+// recordedClockService pins the clock that AppendEvent stamps a timestamp-less
+// event with to the zero time, the value the suite's replays were recorded
+// with. They predate the stamping, so every event the suite appends without a
+// timestamp reached Agent Engine as year 1, and rpcreplay matches a request
+// only if its bytes are identical. The suite needs a pinned clock permanently:
+// platform.Now changes every run, so re-recording with UPDATE_REPLAYS=true and
+// then removing this wrapper would break replay matching on the next run. If
+// the replays are ever re-recorded, pin the clock to that recording's fixed
+// time instead of the zero time.
+type recordedClockService struct {
+	session.Service
+}
+
+func (s recordedClockService) AppendEvent(ctx context.Context, sess session.Session, event *session.Event) error {
+	ctx = platform.WithTimeProvider(ctx, func() time.Time { return time.Time{} })
+	return s.Service.AppendEvent(ctx, sess, event)
+}
+
 func Test_vertexaiService(t *testing.T) {
 	opts := sessiontestsuite.SuiteOptions{
 		SupportsUserProvidedSessionID: true,
@@ -64,7 +83,7 @@ func Test_vertexaiService(t *testing.T) {
 			t.Skipf("no recorded Agent Engine traffic for %s; see casesWithoutReplay", name)
 		}
 		s, _ := emptyService(t, name, false)
-		return s
+		return recordedClockService{s}
 	})
 }
 
@@ -98,6 +117,11 @@ var casesWithoutReplay = map[string]string{
 	// ListEvents RPC is sent, by TestGet_excludeEvents_skipsListEvents in
 	// notfound_test.go.
 	"Test_vertexaiService_Get_exclude_events": "notfound_test.go",
+	// UsageMetadata and CitationMetadata now travel in raw_event, so the
+	// request no longer matches the recording. Pinned offline by
+	// TestModelResponseMetadataRoundTrip until a maintainer re-records with
+	// UPDATE_REPLAYS=true.
+	"Test_vertexaiService_AppendEvent_with_all_fields": "vertexai_test.go",
 }
 
 func Test_vertexaiService_AppendEvent_StructuralValidation(t *testing.T) {
@@ -152,6 +176,98 @@ func Test_vertexaiService_AppendEvent_StructuralValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+type foreignSession struct {
+	id      string
+	appName string
+	userID  string
+}
+
+func (s *foreignSession) ID() string                { return s.id }
+func (s *foreignSession) AppName() string           { return s.appName }
+func (s *foreignSession) UserID() string            { return s.userID }
+func (s *foreignSession) State() session.State      { return nil }
+func (s *foreignSession) Events() session.Events    { return nil }
+func (s *foreignSession) LastUpdateTime() time.Time { return time.Time{} }
+
+var _ session.Session = (*foreignSession)(nil)
+
+func TestAppendEvent_ValidationBeforeRPC(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil session returns error without panic or RPC", func(t *testing.T) {
+		t.Parallel()
+		s, fake := newFakeService(t)
+		err := s.AppendEvent(t.Context(), nil, &session.Event{ID: "e1", Author: "user"})
+		if err == nil {
+			t.Fatal("AppendEvent(nil session) error = nil, want error")
+		}
+		if err.Error() != "session is nil" {
+			t.Errorf("AppendEvent(nil session) error = %q, want %q", err.Error(), "session is nil")
+		}
+		if got := fake.appends.Load(); got != 0 {
+			t.Errorf("AppendEvent RPCs = %d, want 0", got)
+		}
+	})
+
+	t.Run("typed nil localSession returns session is nil without panic or RPC", func(t *testing.T) {
+		t.Parallel()
+		s, fake := newFakeService(t)
+		var typedNil *localSession
+		err := s.AppendEvent(t.Context(), typedNil, &session.Event{ID: "e1", Author: "user"})
+		if err == nil {
+			t.Fatal("AppendEvent(typed nil *localSession) error = nil, want error")
+		}
+		if err.Error() != "session is nil" {
+			t.Errorf("AppendEvent(typed nil *localSession) error = %q, want %q", err.Error(), "session is nil")
+		}
+		if got := fake.appends.Load(); got != 0 {
+			t.Errorf("AppendEvent RPCs = %d, want 0", got)
+		}
+	})
+
+	t.Run("foreign session returns error without calling AppendEvent RPC", func(t *testing.T) {
+		t.Parallel()
+		s, fake := newFakeService(t)
+		foreign := &foreignSession{id: "owned", appName: "123", userID: "user1"}
+		err := s.AppendEvent(t.Context(), foreign, &session.Event{ID: "e1", Author: "user"})
+		if err == nil {
+			t.Fatal("AppendEvent(foreign session) error = nil, want error")
+		}
+		if !strings.Contains(err.Error(), "only supports sessions created by it") {
+			t.Errorf("AppendEvent(foreign session) error = %q, want unsupported-session-type error", err.Error())
+		}
+		if got := fake.appends.Load(); got != 0 {
+			t.Errorf("AppendEvent RPCs = %d, want 0 (must validate session type before remote RPC)", got)
+		}
+	})
+
+	t.Run("empty session ID returns error without calling AppendEvent RPC", func(t *testing.T) {
+		t.Parallel()
+		s, fake := newFakeService(t)
+		sess := &localSession{appName: "123", userID: "user1", sessionID: "", state: map[string]any{}}
+		err := s.AppendEvent(t.Context(), sess, &session.Event{ID: "e1", Author: "user"})
+		if err == nil {
+			t.Fatal("AppendEvent(empty session ID) error = nil, want error")
+		}
+		if got := fake.appends.Load(); got != 0 {
+			t.Errorf("AppendEvent RPCs = %d, want 0", got)
+		}
+	})
+
+	t.Run("nil event returns error without calling AppendEvent RPC", func(t *testing.T) {
+		t.Parallel()
+		s, fake := newFakeService(t)
+		sess := &localSession{appName: "123", userID: "user1", sessionID: "owned", state: map[string]any{}}
+		err := s.AppendEvent(t.Context(), sess, nil)
+		if err == nil {
+			t.Fatal("AppendEvent(nil event) error = nil, want error")
+		}
+		if got := fake.appends.Load(); got != 0 {
+			t.Errorf("AppendEvent RPCs = %d, want 0", got)
+		}
+	})
 }
 
 func emptyService(t *testing.T, name string, offline bool) (session.Service, map[string]string) {

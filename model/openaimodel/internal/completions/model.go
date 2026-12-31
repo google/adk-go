@@ -70,6 +70,7 @@ func (m *Model) GenerateContent(ctx context.Context, req *model.LLMRequest, stre
 	if err != nil {
 		return shared.SingleErrorSequence(err)
 	}
+	params.Messages = appendContinuation(params.Messages)
 	timeout := shared.RequestTimeout(req.Config)
 	if stream {
 		return m.generateStream(ctx, params, timeout)

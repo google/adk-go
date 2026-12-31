@@ -150,3 +150,334 @@ func TestPromptTokenEstimator_SuffixDoesNotLogPairedResponseAsOrphan(t *testing.
 		t.Errorf("paired response in suffix produced a stale-response notice: %q", output)
 	}
 }
+
+// One user message can carry the results of calls from several model turns.
+// Each call must be followed by its own results only, sent once.
+func TestBuildContents_ResponseEventAnswersSeveralCallEvents(t *testing.T) {
+	event := func(author, role string, parts ...*genai.Part) *session.Event {
+		return &session.Event{Author: author, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: role, Parts: parts}}}
+	}
+	call := func(id string) *genai.Part {
+		return &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "tool"}}
+	}
+	result := func(id, status string) *genai.Part {
+		return &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: id, Name: "tool", Response: map[string]any{"status": status}}}
+	}
+	text := genai.NewPartFromText
+	content := func(role string, parts ...*genai.Part) *genai.Content {
+		return &genai.Content{Role: role, Parts: parts}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		events []*session.Event
+		want   []*genai.Content
+	}{
+		{
+			name: "last event",
+			events: []*session.Event{
+				event("agent", "model", call("c1")),
+				event("agent", "model", call("c2")),
+				event("user", "user", result("c1", "done"), result("c2", "done")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1")),
+				content("user", result("c1", "done")),
+				content("model", call("c2")),
+				content("user", result("c2", "done")),
+			},
+		},
+		{
+			name: "text goes with the last call",
+			events: []*session.Event{
+				event("agent", "model", call("c1")),
+				event("agent", "model", call("c2")),
+				event("user", "user", text("here you go"), result("c1", "done"), result("c2", "done")),
+				event("agent", "model", text("thanks")),
+				event("user", "user", text("next")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1")),
+				content("user", result("c1", "done")),
+				content("model", call("c2")),
+				content("user", text("here you go"), result("c2", "done")),
+				content("model", text("thanks")),
+				content("user", text("next")),
+			},
+		},
+		{
+			name: "merged with an earlier response event",
+			events: []*session.Event{
+				event("agent", "model", call("c1"), call("c2")),
+				event("user", "user", result("c1", "pending"), result("c2", "done")),
+				event("agent", "model", call("c3")),
+				event("user", "user", result("c1", "done"), result("c3", "done")),
+				event("agent", "model", text("thanks")),
+				event("user", "user", text("next")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1"), call("c2")),
+				content("user", result("c1", "done"), result("c2", "done")),
+				content("model", call("c3")),
+				content("user", result("c3", "done")),
+				content("model", text("thanks")),
+				content("user", text("next")),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := make([]int, len(tc.events))
+			for i, ev := range tc.events {
+				before[i] = len(ev.Content.Parts)
+			}
+
+			got, err := buildContentsDefault("agent", "", "", tc.events, false, nil)
+			if err != nil {
+				t.Fatalf("buildContentsDefault() error = %v", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+			for i, ev := range tc.events {
+				if len(ev.Content.Parts) != before[i] {
+					t.Errorf("event %d has %d parts after the call, want %d", i, len(ev.Content.Parts), before[i])
+				}
+			}
+		})
+	}
+}
+
+// A model may use one call ID again later in a session. Every call must still be
+// followed by its own result.
+func TestBuildContents_ReusedCallID(t *testing.T) {
+	event := func(author, role string, parts ...*genai.Part) *session.Event {
+		return &session.Event{Author: author, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: role, Parts: parts}}}
+	}
+	call := func(id, name string) *genai.Part {
+		return &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: name}}
+	}
+	result := func(id, name, value string) *genai.Part {
+		return &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: id, Name: name, Response: map[string]any{"result": value}}}
+	}
+	longRunning := func(ev *session.Event, ids ...string) *session.Event {
+		ev.LongRunningToolIDs = ids
+		return ev
+	}
+	text := genai.NewPartFromText
+	content := func(role string, parts ...*genai.Part) *genai.Content {
+		return &genai.Content{Role: role, Parts: parts}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		events []*session.Event
+		want   []*genai.Content
+	}{
+		{
+			name: "by another tool in a later turn",
+			events: []*session.Event{
+				event("user", "user", text("weather?")),
+				event("agent", "model", call("c1", "weather")),
+				event("agent", "user", result("c1", "weather", "sunny")),
+				event("agent", "model", text("It is sunny.")),
+				event("user", "user", text("news?")),
+				event("agent", "model", call("c1", "news")),
+				event("agent", "user", result("c1", "news", "none")),
+			},
+			want: []*genai.Content{
+				content("user", text("weather?")),
+				content("model", call("c1", "weather")),
+				content("user", result("c1", "weather", "sunny")),
+				content("model", text("It is sunny.")),
+				content("user", text("news?")),
+				content("model", call("c1", "news")),
+				content("user", result("c1", "news", "none")),
+			},
+		},
+		{
+			name: "by the next step of the same turn",
+			events: []*session.Event{
+				event("user", "user", text("add up")),
+				event("agent", "model", call("c1", "add")),
+				event("agent", "user", result("c1", "add", "3")),
+				event("agent", "model", call("c1", "add")),
+				event("agent", "user", result("c1", "add", "6")),
+				event("agent", "model", call("c1", "add")),
+				event("agent", "user", result("c1", "add", "10")),
+			},
+			want: []*genai.Content{
+				content("user", text("add up")),
+				content("model", call("c1", "add")),
+				content("user", result("c1", "add", "3")),
+				content("model", call("c1", "add")),
+				content("user", result("c1", "add", "6")),
+				content("model", call("c1", "add")),
+				content("user", result("c1", "add", "10")),
+			},
+		},
+		{
+			name: "by one of several parallel calls",
+			events: []*session.Event{
+				event("agent", "model", call("c1", "weather"), call("c2", "news")),
+				event("agent", "user", result("c1", "weather", "sunny"), result("c2", "news", "none")),
+				event("agent", "model", call("c2", "weather"), call("c3", "news")),
+				event("agent", "user", result("c2", "weather", "rain"), result("c3", "news", "some")),
+				event("agent", "model", text("Done.")),
+				event("user", "user", text("thanks")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1", "weather"), call("c2", "news")),
+				content("user", result("c1", "weather", "sunny"), result("c2", "news", "none")),
+				content("model", call("c2", "weather"), call("c3", "news")),
+				content("user", result("c2", "weather", "rain"), result("c3", "news", "some")),
+				content("model", text("Done.")),
+				content("user", text("thanks")),
+			},
+		},
+		{
+			name: "for a long running tool",
+			events: []*session.Event{
+				longRunning(event("agent", "model", call("c1", "deploy")), "c1"),
+				event("agent", "user", result("c1", "deploy", "pending")),
+				event("user", "user", result("c1", "deploy", "first done")),
+				event("agent", "model", text("First is live.")),
+				event("user", "user", text("again")),
+				longRunning(event("agent", "model", call("c1", "deploy")), "c1"),
+				event("agent", "user", result("c1", "deploy", "pending")),
+				event("agent", "model", text("Started.")),
+				event("user", "user", result("c1", "deploy", "second done")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1", "deploy")),
+				content("user", result("c1", "deploy", "first done")),
+				content("model", text("First is live.")),
+				content("user", text("again")),
+				content("model", call("c1", "deploy")),
+				content("user", result("c1", "deploy", "second done")),
+			},
+		},
+		{
+			name: "with results of two turns in one message",
+			events: []*session.Event{
+				event("agent", "model", call("c1", "weather")),
+				event("agent", "user", result("c1", "weather", "sunny")),
+				longRunning(event("agent", "model", call("c2", "deploy")), "c2"),
+				longRunning(event("agent", "model", call("c1", "deploy")), "c1"),
+				event("user", "user", result("c2", "deploy", "a"), result("c1", "deploy", "b")),
+				event("agent", "model", text("Done.")),
+				event("user", "user", text("thanks")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1", "weather")),
+				content("user", result("c1", "weather", "sunny")),
+				content("model", call("c2", "deploy")),
+				content("user", result("c2", "deploy", "a")),
+				content("model", call("c1", "deploy")),
+				content("user", result("c1", "deploy", "b")),
+				content("model", text("Done.")),
+				content("user", text("thanks")),
+			},
+		},
+		{
+			name: "of a call next to a long running one",
+			events: []*session.Event{
+				longRunning(event("agent", "model", call("c1", "weather"), call("c2", "deploy")), "c2"),
+				event("agent", "user", result("c1", "weather", "sunny")),
+				event("agent", "model", text("The deployment is running.")),
+				event("user", "user", text("news?")),
+				event("agent", "model", call("c1", "news")),
+				event("agent", "user", result("c1", "news", "none")),
+				event("user", "user", result("c2", "deploy", "done")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1", "news")),
+				content("user", result("c1", "news", "none")),
+				content("model", call("c1", "weather"), call("c2", "deploy")),
+				content("user", result("c1", "weather", "sunny"), result("c2", "deploy", "done")),
+			},
+		},
+		{
+			name: "in the event that answers the earlier call",
+			events: []*session.Event{
+				event("agent", "model", call("c1", "weather")),
+				event("agent", "user", result("c1", "weather", "sunny"), call("c1", "news")),
+				event("user", "user", text("hello?")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1", "weather")),
+				content("user", result("c1", "weather", "sunny")),
+				content("user", text("hello?")),
+			},
+		},
+		{
+			name: "by calls stored without an ID",
+			events: []*session.Event{
+				event("agent", "model", call("", "weather")),
+				event("agent", "user", result("", "weather", "sunny")),
+				event("agent", "model", call("", "news")),
+				event("agent", "user", result("", "news", "none")),
+			},
+			want: []*genai.Content{
+				content("model", call("", "weather")),
+				content("user", result("", "weather", "sunny")),
+				content("model", call("", "news")),
+				content("user", result("", "news", "none")),
+			},
+		},
+		{
+			name: "after a call without a result",
+			events: []*session.Event{
+				event("agent", "model", text("One moment."), call("c1", "weather")),
+				event("user", "user", text("hello?")),
+				event("agent", "model", call("c1", "news")),
+				event("agent", "user", result("c1", "news", "none")),
+			},
+			want: []*genai.Content{
+				content("model", text("One moment.")),
+				content("user", text("hello?")),
+				content("model", call("c1", "news")),
+				content("user", result("c1", "news", "none")),
+			},
+		},
+		{
+			name: "with the first result recorded before its call",
+			events: []*session.Event{
+				event("agent", "user", result("c1", "weather", "sunny")),
+				event("agent", "model", call("c1", "weather")),
+				event("agent", "model", call("c1", "news")),
+				event("agent", "user", result("c1", "news", "none")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1", "weather")),
+				content("user", result("c1", "weather", "sunny")),
+				content("model", call("c1", "news")),
+				content("user", result("c1", "news", "none")),
+			},
+		},
+		{
+			name: "by a call without a result",
+			events: []*session.Event{
+				event("agent", "model", call("c1", "weather")),
+				event("agent", "user", result("c1", "weather", "sunny")),
+				event("agent", "model", text("One moment."), call("c1", "news")),
+				event("user", "user", text("hello?")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1", "weather")),
+				content("user", result("c1", "weather", "sunny")),
+				content("model", text("One moment.")),
+				content("user", text("hello?")),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := buildContentsDefault("agent", "", "", tc.events, false, nil)
+			if err != nil {
+				t.Fatalf("buildContentsDefault() error = %v", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

@@ -350,6 +350,13 @@ func validateGenerateContentConfig(cfg *genai.GenerateContentConfig, reqTools ma
 	if cfg.CachedContent != "" {
 		return fmt.Errorf("%w: CachedContent is not supported; use ClientConfig.PromptCache instead", ErrInvalidConfig)
 	}
+	// adk-python ignores cache_control, as it does every config field it does
+	// not map. Rejecting it keeps a request that turns cache writes off from
+	// writing them anyway when ClientConfig.PromptCache is set, and Claude has
+	// no setting that stops cache writes but keeps cache reads to map it to.
+	if cfg.CacheControl != nil {
+		return fmt.Errorf("%w: CacheControl is not supported; Claude prompt caching is set by ClientConfig.PromptCache", ErrInvalidConfig)
+	}
 	// The label the agent flow adds to every request is dropped; Anthropic has
 	// no request labels to send it in.
 	for key := range cfg.Labels {

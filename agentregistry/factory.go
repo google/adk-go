@@ -39,6 +39,9 @@ import (
 type egressConfig struct {
 	httpClient *http.Client
 	headers    map[string]string
+	// toolNamePrefix is set by [WithMCPToolNamePrefix]. It is not egress, but
+	// MCPToolsetOption shares this struct with the egress options.
+	toolNamePrefix bool
 }
 
 func applyRemoteAgentOptions(opts []RemoteAgentOption) egressConfig {
@@ -106,6 +109,47 @@ func WithMCPHeaders(h map[string]string) MCPToolsetOption {
 	return func(e *egressConfig) { addHeaders(e, h) }
 }
 
+// WithMCPToolNamePrefix chooses whether [Client.MCPToolset] exposes each tool
+// as "<prefix>_<tool>". The prefix is the server's display name, or its
+// resource name when the display name is empty, cleaned as follows: each
+// character outside ASCII [a-zA-Z0-9_] becomes an underscore, runs of
+// underscores collapse to one, leading and trailing underscores are trimmed,
+// and an underscore goes before a leading digit. A server with display name
+// "Data MCP" exposes its "search" tool as "Data_MCP_search". MCP calls still
+// use the server-side name. The last call wins; without the option, tools keep
+// their server-side names.
+//
+// Prefixed names are what tool callbacks, confirmation providers and
+// [tool.FilterToolset] predicates see, and what a model's function calls and
+// a saved session contain, so turning the option on for an existing agent
+// renames every tool its prompts and callbacks refer to.
+//
+// Two tools with the same exposed name make every model request fail with a
+// duplicate tool error. Different prefixes can still meet: server "a" with
+// tool "b_c" and server "a_b" with tool "c" both expose "a_b_c". Names are not
+// length-checked, and models cap function names (OpenAI, for example, at 64
+// characters). A resource name used as the prefix is long.
+//
+// adk-python always prefixes. Where this option differs from it:
+//   - It is off by default, because turning it on renames existing tools.
+//   - An empty display name falls back to the resource name. adk-python falls
+//     back only when the record has no displayName, and an empty one gives no
+//     prefix.
+//   - A name that cleans to nothing, such as one of only symbols, CJK
+//     characters or spaces, makes [Client.MCPToolset] return an error naming
+//     the resource. adk-python adds no prefix.
+//   - [tool.FilterToolset] predicates see prefixed names. adk-python's
+//     tool_filter sees the server-side ones.
+//   - adk-python skips a tool whose prefixed name is a reserved ADK tool name.
+//     Go keeps it, so a prefixed name equal to "transfer_to_agent" or
+//     "set_model_response" fails as a duplicate tool when the agent also adds
+//     that tool: transfer_to_agent when it has transfer targets,
+//     set_model_response when its output schema needs that tool to be
+//     combined with tools.
+func WithMCPToolNamePrefix(on bool) MCPToolsetOption {
+	return func(e *egressConfig) { e.toolNamePrefix = on }
+}
+
 // egressClient selects the HTTP client used to reach an MCP endpoint at rawURL.
 // Precedence: an explicit override, then (for a Google API endpoint) the
 // registry's authenticated client, then a default client. Static headers, if
@@ -114,6 +158,17 @@ func (c *Client) egressClient(rawURL string, ec egressConfig) *http.Client {
 	base := ec.httpClient
 	if base == nil {
 		if isGoogleAPI(rawURL) {
+			// Reusing the registry's client differs in two ways from
+			// adk-python, whose MCP egress adds Authorization and
+			// Content-Type but never x-goog-user-project (_get_auth_headers).
+			// The client's transport also sends X-Goog-User-Project when
+			// GOOGLE_CLOUD_QUOTA_PROJECT or the credentials name a quota
+			// project, as every client built on the Google API transport does.
+			// And the headers that transport sets, Authorization among them,
+			// win over WithMCPHeaders, which clientWithHeaders sets before the
+			// transport runs. adk-python lets a registry-level header provider
+			// replace the bearer; Go has no such provider, and a caller
+			// replaces the credentials with WithMCPHTTPClient instead.
 			base = c.httpClient
 		} else {
 			base = http.DefaultClient
@@ -186,7 +241,10 @@ const defaultA2AProtocolVersion = "0.3.0"
 // sub-agent. name is the full agent resource name.
 //
 // The agent card is taken from the registry's embedded card when present, and
-// otherwise synthesized from the agent's discrete fields. Egress auth is left to
+// otherwise synthesized from the agent's discrete fields. An embedded card may
+// use either the A2A 1.0 shape or the 0.3 shape: a 0.3 card
+// names its endpoint in a top-level url, with preferredTransport and
+// additionalInterfaces, instead of supportedInterfaces. Egress auth is left to
 // the caller: pass [WithA2AHTTPClient] (and/or [WithA2AHeaders]) to authenticate
 // requests to the remote agent.
 func (c *Client) RemoteAgent(ctx context.Context, name string, opts ...RemoteAgentOption) (agent.Agent, error) {
@@ -235,20 +293,15 @@ func a2aClientFactory(httpClient *http.Client) *a2aclient.Factory {
 // synthesizing one. resourceName is used as a fallback name.
 func agentCard(info *Agent, resourceName string) (card *a2a.AgentCard, name string, err error) {
 	if info.Card != nil && info.Card.Type == cardTypeA2AAgentCard && len(info.Card.Content) > 0 {
-		var embedded a2a.AgentCard
-		if err := json.Unmarshal(info.Card.Content, &embedded); err != nil {
-			return nil, "", fmt.Errorf("agentregistry: decoding embedded agent card for %q: %w", resourceName, err)
-		}
-		// Fail fast: an interface-less card would otherwise only error at the
-		// first invocation, deep in the a2a client, without the resource name.
-		if len(embedded.SupportedInterfaces) == 0 {
-			return nil, "", fmt.Errorf("agentregistry: embedded agent card for %q has no supported interfaces", resourceName)
+		embedded, err := parseEmbeddedCard(info.Card.Content, resourceName)
+		if err != nil {
+			return nil, "", err
 		}
 		agentName := cleanName(embedded.Name)
 		if agentName == "" {
 			return nil, "", fmt.Errorf("agentregistry: embedded agent card for %q has an empty name", resourceName)
 		}
-		return &embedded, agentName, nil
+		return embedded, agentName, nil
 	}
 
 	url, version, transport, ok := connectionURI(info.Protocols, nil, protocolTypeA2AAgent, "")
@@ -290,6 +343,69 @@ func agentCard(info *Agent, resourceName string) (card *a2a.AgentCard, name stri
 	return card, agentName, nil
 }
 
+// parseEmbeddedCard decodes the agent card a registry record embeds. Content
+// that decodes as an A2A 1.0 card with at least one supportedInterfaces entry
+// is used as decoded. Anything else is read through the A2A 0.3 compatibility
+// parser, as adk-python does (_compat.parse_agent_card): a 0.3 card carries its
+// endpoint in a top-level url, so it decodes as a 1.0 card with no interface,
+// and a card with 0.3-form securitySchemes does not decode as 1.0 at all. The
+// compatibility parser also accepts 1.0 fields, so such a card keeps its
+// supportedInterfaces. Unlike adk-python, a clean 1.0 card skips that parser,
+// which would map 0.3-only fields such as supportsAuthenticatedExtendedCard
+// onto it.
+//
+// When neither reading yields an interface, the error is the 1.0 decode error
+// if there was one, and a no-interfaces error otherwise. Errors from the 0.3
+// parser are dropped: some echo the offending card JSON, which can carry
+// customer content.
+func parseEmbeddedCard(content []byte, resourceName string) (*a2a.AgentCard, error) {
+	var card a2a.AgentCard
+	decodeErr := json.Unmarshal(content, &card)
+	if decodeErr == nil && len(card.SupportedInterfaces) > 0 {
+		return &card, nil
+	}
+	if legacy := parseLegacyCard(content); legacy != nil {
+		return legacy, nil
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("agentregistry: decoding embedded agent card for %q: %w", resourceName, decodeErr)
+	}
+	// Fail fast: an interface-less card would otherwise only error at the
+	// first invocation, deep in the a2a client, without the resource name.
+	return nil, fmt.Errorf("agentregistry: embedded agent card for %q has no supported interfaces", resourceName)
+}
+
+// parseLegacyCard reads content with the a2av0 compatibility parser, which
+// takes 0.3 fields and 1.0 fields alike, preferring the 1.0 field when a card
+// has both, and returns the card in the 1.0 shape.
+// It returns nil when the parser fails or the card has no interface.
+func parseLegacyCard(content []byte) *a2a.AgentCard {
+	// The 0.3 card schema makes preferredTransport default to JSONRPC, but the
+	// a2av0 parser builds the interface for the top-level url only when the
+	// field is set, so a url-only card would convert to no interface.
+	var probe struct {
+		URL                string `json:"url"`
+		PreferredTransport string `json:"preferredTransport"`
+	}
+	if json.Unmarshal(content, &probe) == nil && probe.URL != "" && probe.PreferredTransport == "" {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(content, &raw); err != nil {
+			return nil
+		}
+		raw["preferredTransport"] = json.RawMessage(`"` + a2a.TransportProtocolJSONRPC + `"`)
+		patched, err := json.Marshal(raw)
+		if err != nil {
+			return nil
+		}
+		content = patched
+	}
+	card, err := a2av0.NewAgentCardParser()(content)
+	if err != nil || len(card.SupportedInterfaces) == 0 {
+		return nil
+	}
+	return card
+}
+
 func toA2ASkills(skills []Skill) []a2a.AgentSkill {
 	if len(skills) == 0 {
 		return nil
@@ -315,6 +431,8 @@ func toA2ASkills(skills []Skill) []a2a.AgentSkill {
 // with the registry's Application Default Credentials; use [WithMCPHTTPClient]
 // and/or [WithMCPHeaders] to override or augment egress.
 //
+// Tools keep their server-side names unless [WithMCPToolNamePrefix] is on.
+//
 // Callers must close the returned toolset as described in [mcptoolset.New].
 func (c *Client) MCPToolset(ctx context.Context, name string, opts ...MCPToolsetOption) (tool.Toolset, error) {
 	server, err := c.GetMCPServer(ctx, name)
@@ -330,12 +448,26 @@ func (c *Client) MCPToolset(ctx context.Context, name string, opts ...MCPToolset
 	ec := applyMCPToolsetOptions(opts)
 	egress := c.egressClient(uri, ec)
 
-	return mcptoolset.New(mcptoolset.Config{
+	cfg := mcptoolset.Config{
 		Transport: &mcp.StreamableClientTransport{
 			Endpoint:   uri,
 			HTTPClient: egress,
 		},
-	})
+	}
+	if ec.toolNamePrefix {
+		// adk-python uses an explicit empty displayName as is, which gives no
+		// prefix. MCPServer.DisplayName is a string, so an empty value and an
+		// absent one look the same, and both fall back.
+		prefix := cleanName(cmp.Or(server.DisplayName, name))
+		if prefix == "" {
+			// adk-python adds no prefix here (base_toolset.py:162). A caller
+			// who opted in gets an error instead of unprefixed names. The
+			// message leaves out the display name, which is registry data.
+			return nil, fmt.Errorf("agentregistry: MCP server %q has no name usable as a tool name prefix", name)
+		}
+		cfg.ToolNamePrefix = prefix
+	}
+	return mcptoolset.New(cfg)
 }
 
 // mcpEndpointURI returns the MCP server's connection URI, preferring the JSONRPC

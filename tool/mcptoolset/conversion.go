@@ -15,16 +15,17 @@
 package mcptoolset
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/schemautil"
 	"google.golang.org/adk/v2/tool"
 )
 
@@ -42,8 +43,9 @@ import (
 // or a typed-nil one) or allows it among other types (for example
 // ["null", "object"], which functiontool infers for a pointer argument). It
 // returns an error when the schema is not a JSON object or its top-level type
-// excludes "object", so a returned tool is always accepted by
-// [mcp.Server.AddTool].
+// excludes "object". Nullable parameters accept null, except that properties
+// bound to headers (x-mcp-header) keep the scalar type [mcp.Server.AddTool]
+// requires.
 //
 // ToMCPTool builds only the tool definition. The caller supplies the
 // [mcp.ToolHandler] that runs the tool's logic when the server receives a
@@ -77,12 +79,12 @@ func ToMCPTool(t tool.Tool) (*mcp.Tool, error) {
 				if params.Type == "" || params.Type == genai.TypeUnspecified {
 					// MCP tool arguments are always an object. Treat an untyped
 					// top level as OBJECT so its properties survive conversion,
-					// where geminiToJSONSchema would drop them.
+					// where schemautil.GeminiToJSONSchema would drop them.
 					objectParams := *params
 					objectParams.Type = genai.TypeObject
 					params = &objectParams
 				}
-				schema, err := geminiToJSONSchema(params)
+				schema, err := schemautil.GeminiToJSONSchema(params)
 				if err != nil {
 					return nil, fmt.Errorf("mcptoolset: convert parameters schema for tool %q: %w", t.Name(), err)
 				}
@@ -103,33 +105,43 @@ func ToMCPTool(t tool.Tool) (*mcp.Tool, error) {
 	}, nil
 }
 
-// objectInputSchema returns schema in a form that [mcp.Server.AddTool] accepts:
-// a value that marshals to a JSON object whose "type" is "object". A schema
-// that already satisfies this is returned unchanged. A schema that omits the
-// top-level type, or lists "object" among several types, is returned as a copy
-// with type "object". Any other schema is an error. The caller's schema is
-// never modified.
+// objectInputSchema converts nullable fields on a copy and restricts the root
+// to an object as required by MCP.
 func objectInputSchema(schema any) (any, error) {
-	if s, ok := schema.(*jsonschema.Schema); ok && s != nil && s.Type == "object" {
-		return s, nil
-	}
 	data, err := json.Marshal(schema)
 	if err != nil {
 		return nil, fmt.Errorf("marshal schema: %w", err)
 	}
 	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&m); err != nil {
 		return nil, fmt.Errorf("schema is not a JSON object: %w", err)
 	}
-	if _, isJSONSchema := schema.(*jsonschema.Schema); !isJSONSchema && m["type"] == "object" {
-		return schema, nil
-	}
+	// A nullable root must still be an object, even when it has a $ref.
+	_, nullableRoot := m["nullable"]
+	delete(m, "nullable")
+	// adk-python widens nullable header types. The Go MCP SDK requires them
+	// to stay scalar. Marking them non-nullable lets the converter below
+	// report the removal of the keyword.
+	schemautil.Walk(m, func(node map[string]any) {
+		if _, header := node["x-mcp-header"]; header && node["nullable"] == true {
+			node["nullable"] = false
+		}
+	})
+	changed := schemautil.NullableToJSONSchema(m)
 	switch typ := m["type"].(type) {
 	case nil:
 		// No top-level type constraint: arguments are an object anyway.
 	case string:
 		if typ != "object" {
 			return nil, fmt.Errorf("schema type %q is not \"object\"", typ)
+		}
+		if !nullableRoot && !changed {
+			// AddTool checks the Type field directly for a *jsonschema.Schema.
+			if s, ok := schema.(*jsonschema.Schema); !ok || s.Type == "object" {
+				return schema, nil
+			}
 		}
 	case []any:
 		if !slices.Contains(typ, any("object")) {
@@ -143,102 +155,4 @@ func objectInputSchema(schema any) (any, error) {
 	}
 	m["type"] = "object"
 	return m, nil
-}
-
-// geminiToJSONSchema converts a Gemini Schema into a JSON Schema map.
-func geminiToJSONSchema(schema *genai.Schema) (map[string]any, error) {
-	if schema == nil {
-		return nil, errors.New("mcptoolset: gemini schema is nil")
-	}
-	data, err := json.Marshal(schema)
-	if err != nil {
-		return nil, fmt.Errorf("mcptoolset: marshal gemini schema: %w", err)
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("mcptoolset: unmarshal gemini schema: %w", err)
-	}
-	normalizeGeminiSchemaMap(raw)
-	return raw, nil
-}
-
-// normalizeGeminiSchemaMap normalizes a marshaled genai.Schema map in place into
-// JSON Schema, recursively normalizing schema child nodes. Like adk-python's
-// gemini_to_json_schema, it keeps the OpenAPI "nullable" keyword and leaves
-// enum values as strings whatever the type, so the result is close to, but
-// not strictly, standard JSON Schema.
-func normalizeGeminiSchemaMap(raw map[string]any) {
-	delete(raw, "propertyOrdering")
-
-	typeStr, _ := raw["type"].(string)
-	geminiType := genai.Type(strings.ToUpper(typeStr))
-
-	// Omitted/unspecified types impose no JSON Schema type constraint. Vertex
-	// function declarations also mark a union as OBJECT plus anyOf; that OBJECT
-	// is a placeholder, so the anyOf branches carry the type.
-	isUnionPlaceholder := false
-	if geminiType == genai.TypeObject {
-		if anyOf, ok := raw["anyOf"].([]any); ok {
-			for _, elem := range anyOf {
-				if subSchema, ok := elem.(map[string]any); ok {
-					subTypeStr, _ := subSchema["type"].(string)
-					subType := genai.Type(strings.ToUpper(subTypeStr))
-					if subType != "" && subType != genai.TypeUnspecified && subType != genai.TypeObject {
-						isUnionPlaceholder = true
-						break
-					}
-				}
-			}
-		}
-	}
-
-	if geminiType == "" || geminiType == genai.TypeUnspecified || isUnionPlaceholder {
-		delete(raw, "type")
-	} else {
-		raw["type"] = strings.ToLower(string(geminiType))
-	}
-
-	if nullable, ok := raw["nullable"].(bool); ok && !nullable {
-		delete(raw, "nullable")
-	}
-
-	if geminiType != genai.TypeString {
-		delete(raw, "pattern")
-		delete(raw, "minLength")
-		delete(raw, "maxLength")
-	}
-
-	if geminiType != genai.TypeNumber && geminiType != genai.TypeInteger {
-		delete(raw, "minimum")
-		delete(raw, "maximum")
-	}
-
-	if geminiType != genai.TypeArray {
-		delete(raw, "items")
-		delete(raw, "minItems")
-		delete(raw, "maxItems")
-	} else if items, ok := raw["items"].(map[string]any); ok {
-		normalizeGeminiSchemaMap(items)
-	}
-
-	if geminiType != genai.TypeObject {
-		delete(raw, "properties")
-		delete(raw, "required")
-		delete(raw, "minProperties")
-		delete(raw, "maxProperties")
-	} else if props, ok := raw["properties"].(map[string]any); ok {
-		for _, v := range props {
-			if propSchema, ok := v.(map[string]any); ok {
-				normalizeGeminiSchemaMap(propSchema)
-			}
-		}
-	}
-
-	if anyOf, ok := raw["anyOf"].([]any); ok {
-		for _, elem := range anyOf {
-			if subSchema, ok := elem.(map[string]any); ok {
-				normalizeGeminiSchemaMap(subSchema)
-			}
-		}
-	}
 }

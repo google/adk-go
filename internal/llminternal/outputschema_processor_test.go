@@ -23,6 +23,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -186,6 +187,118 @@ func TestOutputSchemaRequestProcessor(t *testing.T) {
 	})
 }
 
+func TestOutputSchemaRequestProcessor_LiveAndNonLive(t *testing.T) {
+	t.Parallel()
+
+	schema := &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{
+			"city":                {Type: genai.TypeString},
+			"temperature_celsius": {Type: genai.TypeNumber},
+		},
+		Required: []string{"city", "temperature_celsius"},
+	}
+
+	tests := []struct {
+		name              string
+		markLiveFlow      bool
+		markDifferentFlow bool
+		runCfg            *runconfig.RunConfig
+		agentRunCfg       *agent.RunConfig
+		wantSetModelResp  bool
+	}{
+		{
+			name:             "live_skips_set_model_response",
+			markLiveFlow:     true,
+			wantSetModelResp: false,
+		},
+		{
+			name:              "other_flow_on_live_ctx_injects_set_model_response",
+			markDifferentFlow: true,
+			wantSetModelResp:  true,
+		},
+		{
+			name: "live_runconfig_without_live_preprocess_injects_set_model_response",
+			runCfg: &runconfig.RunConfig{
+				StreamingMode: runconfig.StreamingModeBidi,
+				Live:          &agent.LiveRunConfig{},
+			},
+			wantSetModelResp: true,
+		},
+		{
+			name:             "non_live_sse_injects_set_model_response",
+			runCfg:           &runconfig.RunConfig{StreamingMode: runconfig.StreamingModeSSE},
+			agentRunCfg:      &agent.RunConfig{StreamingMode: agent.StreamingModeSSE},
+			wantSetModelResp: true,
+		},
+		{
+			name:             "non_live_none_injects_set_model_response",
+			runCfg:           &runconfig.RunConfig{StreamingMode: runconfig.StreamingModeNone},
+			agentRunCfg:      &agent.RunConfig{StreamingMode: agent.StreamingModeNone},
+			wantSetModelResp: true,
+		},
+		{
+			name:             "non_live_no_runconfig_injects_set_model_response",
+			wantSetModelResp: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			baseAgent := utils.Must(agent.New(agent.Config{Name: "weather_agent"}))
+			mockAgent := &mockLLMAgent{
+				Agent: baseAgent,
+				s: &State{
+					Model:        &mockLLM{name: "gemini-2.5-flash"},
+					OutputSchema: schema,
+					Tools:        []tool.Tool{&mockTool{name: "get_weather"}},
+				},
+			}
+
+			baseCtx := t.Context()
+			if tc.runCfg != nil {
+				baseCtx = runconfig.ToContext(baseCtx, tc.runCfg)
+			}
+			ctx := icontext.NewInvocationContext(baseCtx, icontext.InvocationContextParams{
+				Agent:     mockAgent,
+				RunConfig: tc.agentRunCfg,
+			})
+			f := &Flow{}
+			if tc.markLiveFlow {
+				ctx = withLivePreprocess(ctx, f)
+			} else if tc.markDifferentFlow {
+				ctx = withLivePreprocess(ctx, &Flow{})
+			}
+			req := &model.LLMRequest{}
+			for ev, err := range outputSchemaRequestProcessor(ctx, req, f) {
+				if ev != nil || err != nil {
+					t.Fatalf("outputSchemaRequestProcessor yielded (%v, %v)", ev, err)
+				}
+			}
+
+			_, hasTool := req.Tools["set_model_response"]
+			if hasTool != tc.wantSetModelResp {
+				t.Errorf("req.Tools has set_model_response = %t, want %t", hasTool, tc.wantSetModelResp)
+			}
+
+			hasInstruction := false
+			if req.Config != nil && req.Config.SystemInstruction != nil {
+				for _, s := range utils.TextParts(req.Config.SystemInstruction) {
+					if strings.Contains(s, "set_model_response") {
+						hasInstruction = true
+						break
+					}
+				}
+			}
+			if hasInstruction != tc.wantSetModelResp {
+				t.Errorf("SystemInstruction mentions set_model_response = %t, want %t", hasInstruction, tc.wantSetModelResp)
+			}
+		})
+	}
+}
+
 func TestCreateFinalModelResponseEvent(t *testing.T) {
 	// Setup context
 	a := utils.Must(agent.New(agent.Config{Name: "TestAgent"}))
@@ -217,6 +330,10 @@ func TestCreateFinalModelResponseEvent(t *testing.T) {
 }
 
 func TestGetStructuredModelResponse(t *testing.T) {
+	answering := &setModelResponseTool{}
+	answering.answers.Store("call-1", true)
+	tools := map[string]tool.Tool{answering.Name(): answering}
+
 	t.Run("ExtractsResponse", func(t *testing.T) {
 		event := &session.Event{
 			LLMResponse: model.LLMResponse{
@@ -224,6 +341,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 					Parts: []*genai.Part{
 						{
 							FunctionResponse: &genai.FunctionResponse{
+								ID:   "call-1",
 								Name: "set_model_response",
 								Response: map[string]any{
 									"result": 123.0,
@@ -235,7 +353,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 			},
 		}
 
-		got, err := retrieveStructuredModelResponse(event)
+		got, err := retrieveStructuredModelResponse(event, tools)
 		if err != nil {
 			t.Fatalf("GetStructuredModelResponse error: %v", err)
 		}
@@ -259,6 +377,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 					Parts: []*genai.Part{
 						{
 							FunctionResponse: &genai.FunctionResponse{
+								ID:       "call-1",
 								Name:     "other_tool",
 								Response: map[string]any{"x": 1},
 							},
@@ -268,7 +387,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 			},
 		}
 
-		got, err := retrieveStructuredModelResponse(event)
+		got, err := retrieveStructuredModelResponse(event, tools)
 		if err != nil {
 			t.Fatal("Expected nil for tool name mismatch, got error")
 		}
@@ -278,7 +397,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 	})
 
 	t.Run("NilEvent", func(t *testing.T) {
-		got, err := retrieveStructuredModelResponse(nil)
+		got, err := retrieveStructuredModelResponse(nil, tools)
 		if err != nil {
 			t.Fatal("Expected nil for nil event, got error")
 		}

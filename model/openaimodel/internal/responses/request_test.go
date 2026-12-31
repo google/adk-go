@@ -3245,3 +3245,106 @@ func TestTranslatedFieldsAreNotRejected(t *testing.T) {
 		})
 	}
 }
+
+// TestBuildParams_NullableSchemaOnTheWire checks the serialized request: a nullable field
+// accepts null in tool parameters and response schemas, whether set as a genai
+// schema or a JSON schema, and a nullable nested object is still made strict.
+func TestBuildParams_NullableSchemaOnTheWire(t *testing.T) {
+	genaiSchema := &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{"address": {
+			Type:       genai.TypeObject,
+			Nullable:   new(true),
+			Properties: map[string]*genai.Schema{"city": {Type: genai.TypeString, Nullable: new(true)}},
+		}},
+	}
+	jsonSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{"address": map[string]any{
+			"type":       "object",
+			"nullable":   true,
+			"properties": map[string]any{"city": map[string]any{"type": "string", "nullable": true}},
+		}},
+	}
+	wantTool := map[string]any{
+		"type": "object",
+		"properties": map[string]any{"address": map[string]any{
+			"type":       []any{"object", "null"},
+			"properties": map[string]any{"city": map[string]any{"type": []any{"string", "null"}}},
+		}},
+	}
+	wantResponse := map[string]any{
+		"type":                 "object",
+		"required":             []any{"address"},
+		"additionalProperties": false,
+		"properties": map[string]any{"address": map[string]any{
+			"type":                 []any{"object", "null"},
+			"required":             []any{"city"},
+			"additionalProperties": false,
+			"properties":           map[string]any{"city": map[string]any{"type": []any{"string", "null"}}},
+		}},
+	}
+	for _, tc := range []struct {
+		name string
+		decl *genai.FunctionDeclaration
+		cfg  *genai.GenerateContentConfig
+	}{
+		{
+			name: "genai schema",
+			decl: &genai.FunctionDeclaration{Name: "save", Parameters: genaiSchema},
+			cfg:  &genai.GenerateContentConfig{ResponseSchema: genaiSchema},
+		},
+		{
+			name: "json schema",
+			decl: &genai.FunctionDeclaration{Name: "save", ParametersJsonSchema: jsonSchema},
+			cfg:  &genai.GenerateContentConfig{ResponseJsonSchema: jsonSchema},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Tools = []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{tc.decl}}}
+			params, err := buildParams("fallback", &model.LLMRequest{
+				Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+				Config:   tc.cfg,
+			})
+			if err != nil {
+				t.Fatalf("buildParams() err = %v", err)
+			}
+			data, err := json.Marshal(params)
+			if err != nil {
+				t.Fatalf("json.Marshal() err = %v", err)
+			}
+			var wire map[string]any
+			if err := json.Unmarshal(data, &wire); err != nil {
+				t.Fatalf("json.Unmarshal() err = %v", err)
+			}
+			tool := wire["tools"].([]any)[0].(map[string]any)
+			if got := tool["parameters"]; !reflect.DeepEqual(got, wantTool) {
+				t.Errorf("tool parameters = %v, want %v", got, wantTool)
+			}
+			format := wire["text"].(map[string]any)["format"].(map[string]any)
+			if got := format["schema"]; !reflect.DeepEqual(got, wantResponse) {
+				t.Errorf("response schema = %v, want %v", got, wantResponse)
+			}
+		})
+	}
+}
+
+// TestBuildParams_NullableRootRefOnTheWire checks that a response schema whose
+// root is a $ref to a nullable definition is sent with an object root.
+func TestBuildParams_NullableRootRefOnTheWire(t *testing.T) {
+	req := &model.LLMRequest{
+		Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+		Config: &genai.GenerateContentConfig{ResponseJsonSchema: map[string]any{
+			"$ref":  "#/$defs/Root",
+			"$defs": map[string]any{"Root": map[string]any{"type": "object", "nullable": true}},
+		}},
+	}
+	params, err := buildParams("fallback", req)
+	if err != nil {
+		t.Fatalf("buildParams() err = %v", err)
+	}
+	schema := params.Text.Format.OfJSONSchema.Schema
+	if got := schema["type"]; got != "object" {
+		t.Errorf("root type = %v, want object", got)
+	}
+}

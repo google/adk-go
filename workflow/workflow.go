@@ -328,15 +328,13 @@ func (w *Workflow) RunNode(ctx agent.Context, input any) iter.Seq2[*session.Even
 	return func(yield func(*session.Event, error) bool) {
 		s := newScheduler(ctx, w.graph, w.maxConcurrency)
 		s.workflowName = w.name
+		defer s.cleanup()
 		// Seed: schedule START with the supplied input.
 		startState := s.state.EnsureNode(Start.Name())
 		startState.Input = input
 		s.scheduleNode(Start, input, "", ctx.Branch())
 
 		s.run(yield, false)
-
-		// All goroutines have returned; ensure no leak.
-		s.wg.Wait()
 	}
 }
 

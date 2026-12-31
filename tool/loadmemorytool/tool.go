@@ -23,6 +23,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/memory"
@@ -59,6 +60,13 @@ func (t *loadMemoryTool) Description() string {
 // IsLongRunning implements tool.Tool.
 func (t *loadMemoryTool) IsLongRunning() bool {
 	return false
+}
+
+var _ tooltype.Reporter = (*loadMemoryTool)(nil)
+
+// GenAIToolType reports the tool's semantic convention type.
+func (*loadMemoryTool) GenAIToolType() tooltype.Type {
+	return tooltype.Datastore
 }
 
 // Declaration returns the GenAI FunctionDeclaration for the load_memory tool.

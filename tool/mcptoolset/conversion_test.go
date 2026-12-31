@@ -16,6 +16,7 @@ package mcptoolset
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -99,7 +100,7 @@ func TestToMCPTool(t *testing.T) {
 				"type": "object",
 				"properties": map[string]any{
 					"email": map[string]any{"type": "string"},
-					"age":   map[string]any{"type": "integer"},
+					"age":   map[string]any{"type": "integer", "x-mcp-header": "Age", "default": 18},
 					"tags": map[string]any{
 						"type":  "array",
 						"items": map[string]any{"type": "string"},
@@ -172,11 +173,13 @@ func TestToMCPTool(t *testing.T) {
 					Name:        "get_weather",
 					Description: "Gets weather information",
 					Parameters: &genai.Schema{
-						Type: genai.TypeObject,
+						Type:     genai.TypeObject,
+						Nullable: new(true),
 						Properties: map[string]*genai.Schema{
 							"location": {
 								Type:        genai.TypeString,
 								Description: "The location to get weather for",
+								Nullable:    new(true),
 							},
 							"units": {
 								Type:        genai.TypeString,
@@ -195,7 +198,7 @@ func TestToMCPTool(t *testing.T) {
 					"type": "object",
 					"properties": map[string]any{
 						"location": map[string]any{
-							"type":        "string",
+							"type":        []any{"string", "null"},
 							"description": "The location to get weather for",
 						},
 						"units": map[string]any{
@@ -208,7 +211,7 @@ func TestToMCPTool(t *testing.T) {
 			},
 		},
 		{
-			name: "tool with ParametersJsonSchema uses it directly",
+			name: "rewriting a nullable JSON schema preserves a large integer default",
 			tool: &stubToolWithDecl{
 				name:        "search",
 				description: "Searches a database",
@@ -221,10 +224,12 @@ func TestToMCPTool(t *testing.T) {
 							"query": map[string]any{
 								"type":        "string",
 								"description": "The search query",
+								"nullable":    true,
 							},
 							"limit": map[string]any{
 								"type":        "integer",
 								"description": "Maximum number of results",
+								"default":     int64(9007199254740993),
 							},
 						},
 						"required": []any{"query"},
@@ -238,12 +243,13 @@ func TestToMCPTool(t *testing.T) {
 					"type": "object",
 					"properties": map[string]any{
 						"query": map[string]any{
-							"type":        "string",
+							"type":        []any{"string", "null"},
 							"description": "The search query",
 						},
 						"limit": map[string]any{
 							"type":        "integer",
 							"description": "Maximum number of results",
+							"default":     json.Number("9007199254740993"),
 						},
 					},
 					"required": []any{"query"},
@@ -264,10 +270,10 @@ func TestToMCPTool(t *testing.T) {
 							"schema_param": {Type: genai.TypeString},
 						},
 					},
-					ParametersJsonSchema: map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"json_param": map[string]any{"type": "string"},
+					ParametersJsonSchema: &jsonschema.Schema{
+						Type: "object",
+						Properties: map[string]*jsonschema.Schema{
+							"json_param": {Type: "string", Extra: map[string]any{"nullable": true}},
 						},
 					},
 				},
@@ -278,13 +284,13 @@ func TestToMCPTool(t *testing.T) {
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"json_param": map[string]any{"type": "string"},
+						"json_param": map[string]any{"type": []any{"string", "null"}},
 					},
 				},
 			},
 		},
 		{
-			name: "tool with complex nested schema",
+			name: "nested schema with a header and no nullable keywords is returned unchanged",
 			tool: &stubToolWithDecl{
 				name:        "create_user",
 				description: "Creates a new user",
@@ -362,6 +368,37 @@ func TestToMCPTool(t *testing.T) {
 				Name:        "empty_map",
 				Description: "Empty schema",
 				InputSchema: map[string]any{"type": "object"},
+			},
+		},
+		{
+			name: "nullable root stays an object",
+			tool: &stubToolWithDecl{
+				name: "root",
+				decl: &genai.FunctionDeclaration{
+					ParametersJsonSchema: map[string]any{"type": "object", "nullable": true},
+				},
+			},
+			want: &mcp.Tool{Name: "root", InputSchema: map[string]any{"type": "object"}},
+		},
+		{
+			name: "nullable root keeps its reference",
+			tool: &stubToolWithDecl{
+				name: "root_ref",
+				decl: &genai.FunctionDeclaration{
+					ParametersJsonSchema: map[string]any{
+						"nullable": true,
+						"$ref":     "#/$defs/input",
+						"$defs":    map[string]any{"input": map[string]any{"type": "object"}},
+					},
+				},
+			},
+			want: &mcp.Tool{
+				Name: "root_ref",
+				InputSchema: map[string]any{
+					"type":  "object",
+					"$ref":  "#/$defs/input",
+					"$defs": map[string]any{"input": map[string]any{"type": "object"}},
+				},
 			},
 		},
 		{
@@ -576,8 +613,20 @@ func TestToMCPToolServerRegistration(t *testing.T) {
 		},
 	}
 
+	headerTool := &stubToolWithDecl{
+		name: "route",
+		decl: &genai.FunctionDeclaration{
+			ParametersJsonSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"region": map[string]any{"type": "string", "x-mcp-header": "Region", "nullable": true},
+				},
+			},
+		},
+	}
+
 	// server.AddTool panics on a schema it rejects, failing the test.
-	for _, adkTool := range []tool.Tool{fnTool, paramTool, noDeclTool, ptrTool, typedNilTool, typelessTool} {
+	for _, adkTool := range []tool.Tool{fnTool, paramTool, noDeclTool, ptrTool, typedNilTool, typelessTool, headerTool} {
 		mcpTool, err := ToMCPTool(adkTool)
 		if err != nil {
 			t.Fatalf("ToMCPTool(%q) error = %v", adkTool.Name(), err)
@@ -609,8 +658,8 @@ func TestToMCPToolServerRegistration(t *testing.T) {
 		gotByName[tool.Name] = tool
 	}
 
-	if len(gotByName) != 6 {
-		t.Fatalf("ListTools() returned %d tools, want 6", len(gotByName))
+	if len(gotByName) != 7 {
+		t.Fatalf("ListTools() returned %d tools, want 7", len(gotByName))
 	}
 
 	wantWeatherSchema := map[string]any{
@@ -667,436 +716,21 @@ func TestToMCPToolServerRegistration(t *testing.T) {
 		t.Errorf("typed_nil InputSchema mismatch (-want +got):\n%s", diff)
 	}
 
+	wantHeaderSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"region": map[string]any{"type": "string", "x-mcp-header": "Region"},
+		},
+	}
+	if !cmp.Equal(wantHeaderSchema, gotByName["route"].InputSchema) {
+		t.Error("ListTools() did not preserve the scalar header parameter")
+	}
+
 	wantTypelessSchema := map[string]any{
 		"type":       "object",
 		"properties": map[string]any{"q": map[string]any{"type": "string"}},
 	}
 	if diff := cmp.Diff(wantTypelessSchema, gotByName["typeless"].InputSchema); diff != "" {
 		t.Errorf("typeless InputSchema mismatch (-want +got):\n%s", diff)
-	}
-}
-
-func TestGeminiToJSONSchema(t *testing.T) {
-	tests := []struct {
-		name    string
-		schema  *genai.Schema
-		want    map[string]any
-		wantErr bool
-	}{
-		{
-			name:    "nil schema returns error",
-			schema:  nil,
-			wantErr: true,
-		},
-		{
-			name: "unmarshalable schema returns error",
-			schema: &genai.Schema{
-				Type:    genai.TypeString,
-				Example: make(chan int),
-			},
-			wantErr: true,
-		},
-		{
-			name:   "unset type omits type constraint",
-			schema: &genai.Schema{},
-			want:   map[string]any{},
-		},
-		{
-			name:   "unspecified type omits type constraint",
-			schema: &genai.Schema{Type: genai.TypeUnspecified},
-			want:   map[string]any{},
-		},
-		{
-			name:   "explicit null type maps to null",
-			schema: &genai.Schema{Type: genai.TypeNULL},
-			want:   map[string]any{"type": "null"},
-		},
-		{
-			name:   "type is lowercased",
-			schema: &genai.Schema{Type: genai.TypeString},
-			want:   map[string]any{"type": "string"},
-		},
-		{
-			name:   "boolean type is lowercased",
-			schema: &genai.Schema{Type: genai.TypeBoolean},
-			want:   map[string]any{"type": "boolean"},
-		},
-		{
-			name: "direct fields are preserved",
-			schema: &genai.Schema{
-				Type:        genai.TypeString,
-				Title:       "City",
-				Description: "A city name",
-				Default:     "Paris",
-				Enum:        []string{"Paris", "Rome"},
-				Format:      "enum",
-				Example:     "Rome",
-			},
-			want: map[string]any{
-				"type":        "string",
-				"title":       "City",
-				"description": "A city name",
-				"default":     "Paris",
-				"enum":        []any{"Paris", "Rome"},
-				"format":      "enum",
-				"example":     "Rome",
-			},
-		},
-		{
-			name: "nullable true is emitted",
-			schema: &genai.Schema{
-				Type:     genai.TypeString,
-				Nullable: new(true),
-			},
-			want: map[string]any{
-				"type":     "string",
-				"nullable": true,
-			},
-		},
-		{
-			name: "nullable false is omitted",
-			schema: &genai.Schema{
-				Type:     genai.TypeString,
-				Nullable: new(false),
-			},
-			want: map[string]any{
-				"type": "string",
-			},
-		},
-		{
-			name: "string constraints are preserved on string type",
-			schema: &genai.Schema{
-				Type:      genai.TypeString,
-				Pattern:   "^a.*",
-				MinLength: new(int64(2)),
-				MaxLength: new(int64(8)),
-			},
-			want: map[string]any{
-				"type":      "string",
-				"pattern":   "^a.*",
-				"minLength": float64(2),
-				"maxLength": float64(8),
-			},
-		},
-		{
-			name: "string constraints are dropped for non-string type",
-			schema: &genai.Schema{
-				Type:      genai.TypeInteger,
-				Pattern:   "^a.*",
-				MinLength: new(int64(2)),
-				MaxLength: new(int64(8)),
-				Minimum:   new(1.0),
-			},
-			want: map[string]any{
-				"type":    "integer",
-				"minimum": float64(1),
-			},
-		},
-		{
-			name: "numeric constraints are dropped for string type",
-			schema: &genai.Schema{
-				Type:    genai.TypeString,
-				Minimum: new(1.0),
-				Maximum: new(5.0),
-				Pattern: "x",
-			},
-			want: map[string]any{
-				"type":    "string",
-				"pattern": "x",
-			},
-		},
-		{
-			name: "numeric constraints are kept for number type",
-			schema: &genai.Schema{
-				Type:    genai.TypeNumber,
-				Minimum: new(0.5),
-				Maximum: new(9.5),
-			},
-			want: map[string]any{
-				"type":    "number",
-				"minimum": float64(0.5),
-				"maximum": float64(9.5),
-			},
-		},
-		{
-			name: "numeric constraints are kept for integer type",
-			schema: &genai.Schema{
-				Type:    genai.TypeInteger,
-				Minimum: new(1.0),
-				Maximum: new(10.0),
-			},
-			want: map[string]any{
-				"type":    "integer",
-				"minimum": float64(1),
-				"maximum": float64(10),
-			},
-		},
-		{
-			name: "array items and constraints are converted recursively",
-			schema: &genai.Schema{
-				Type: genai.TypeArray,
-				Items: &genai.Schema{
-					Type:      genai.TypeString,
-					MaxLength: new(int64(4)),
-				},
-				MinItems: new(int64(1)),
-				MaxItems: new(int64(3)),
-			},
-			want: map[string]any{
-				"type": "array",
-				"items": map[string]any{
-					"type":      "string",
-					"maxLength": float64(4),
-				},
-				"minItems": float64(1),
-				"maxItems": float64(3),
-			},
-		},
-		{
-			name:   "array without items omits items key",
-			schema: &genai.Schema{Type: genai.TypeArray},
-			want:   map[string]any{"type": "array"},
-		},
-		{
-			name: "array constraints are dropped for non-array type",
-			schema: &genai.Schema{
-				Type:     genai.TypeString,
-				Items:    &genai.Schema{Type: genai.TypeString},
-				MinItems: new(int64(1)),
-				MaxItems: new(int64(3)),
-			},
-			want: map[string]any{"type": "string"},
-		},
-		{
-			name: "object properties and constraints are converted recursively",
-			schema: &genai.Schema{
-				Type: genai.TypeObject,
-				Properties: map[string]*genai.Schema{
-					"name": {
-						Type:      genai.TypeString,
-						MaxLength: new(int64(10)),
-					},
-					"tags": {
-						Type:  genai.TypeArray,
-						Items: &genai.Schema{Type: genai.TypeString},
-					},
-				},
-				Required:      []string{"name"},
-				MinProperties: new(int64(1)),
-				MaxProperties: new(int64(2)),
-			},
-			want: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"name": map[string]any{
-						"type":      "string",
-						"maxLength": float64(10),
-					},
-					"tags": map[string]any{
-						"type":  "array",
-						"items": map[string]any{"type": "string"},
-					},
-				},
-				"required":      []any{"name"},
-				"minProperties": float64(1),
-				"maxProperties": float64(2),
-			},
-		},
-		{
-			name: "object constraints are dropped for non-object type",
-			schema: &genai.Schema{
-				Type: genai.TypeString,
-				Properties: map[string]*genai.Schema{
-					"name": {Type: genai.TypeString},
-				},
-				Required:      []string{"name"},
-				MinProperties: new(int64(1)),
-				MaxProperties: new(int64(2)),
-			},
-			want: map[string]any{"type": "string"},
-		},
-		{
-			name: "propertyOrdering is stripped at every depth while user property named propertyOrdering is preserved",
-			schema: &genai.Schema{
-				Type:             genai.TypeObject,
-				PropertyOrdering: []string{"nested", "propertyOrdering", "list"},
-				Properties: map[string]*genai.Schema{
-					"propertyOrdering": {
-						Type: genai.TypeString,
-					},
-					"nested": {
-						Type:             genai.TypeObject,
-						PropertyOrdering: []string{"leaf"},
-						Properties: map[string]*genai.Schema{
-							"leaf": {Type: genai.TypeString},
-						},
-					},
-					"list": {
-						Type: genai.TypeArray,
-						Items: &genai.Schema{
-							Type:             genai.TypeObject,
-							PropertyOrdering: []string{"item"},
-							Properties: map[string]*genai.Schema{
-								"item": {Type: genai.TypeInteger},
-							},
-						},
-					},
-				},
-				AnyOf: []*genai.Schema{
-					{
-						Type:             genai.TypeObject,
-						PropertyOrdering: []string{"branch"},
-						Properties: map[string]*genai.Schema{
-							"branch": {Type: genai.TypeBoolean},
-						},
-					},
-				},
-				Default: map[string]any{
-					"propertyOrdering": []string{"keep"},
-					"type":             "STRING",
-				},
-			},
-			want: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"propertyOrdering": map[string]any{
-						"type": "string",
-					},
-					"nested": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"leaf": map[string]any{"type": "string"},
-						},
-					},
-					"list": map[string]any{
-						"type": "array",
-						"items": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"item": map[string]any{"type": "integer"},
-							},
-						},
-					},
-				},
-				"anyOf": []any{
-					map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"branch": map[string]any{"type": "boolean"},
-						},
-					},
-				},
-				"default": map[string]any{
-					"propertyOrdering": []any{"keep"},
-					"type":             "STRING",
-				},
-			},
-		},
-		{
-			name: "anyOf subschemas are converted recursively",
-			schema: &genai.Schema{
-				AnyOf: []*genai.Schema{
-					{Type: genai.TypeString},
-					{Type: genai.TypeInteger, Minimum: new(0.0)},
-				},
-			},
-			want: map[string]any{
-				"anyOf": []any{
-					map[string]any{"type": "string"},
-					map[string]any{"type": "integer", "minimum": float64(0)},
-				},
-			},
-		},
-		{
-			name: "explicit non-object type is preserved alongside anyOf",
-			schema: &genai.Schema{
-				Type: genai.TypeString,
-				AnyOf: []*genai.Schema{
-					{Type: genai.TypeString},
-					{Type: genai.TypeInteger},
-				},
-			},
-			want: map[string]any{
-				"type": "string",
-				"anyOf": []any{
-					map[string]any{"type": "string"},
-					map[string]any{"type": "integer"},
-				},
-			},
-		},
-		{
-			name: "object union placeholder with non-object anyOf branches omits outer object type",
-			schema: &genai.Schema{
-				Type: genai.TypeObject,
-				AnyOf: []*genai.Schema{
-					{Type: genai.TypeString},
-					{Type: genai.TypeInteger},
-				},
-			},
-			want: map[string]any{
-				"anyOf": []any{
-					map[string]any{"type": "string"},
-					map[string]any{"type": "integer"},
-				},
-			},
-		},
-		{
-			name: "object union placeholder keeps properties and required",
-			schema: &genai.Schema{
-				Type: genai.TypeObject,
-				Properties: map[string]*genai.Schema{
-					"name": {Type: genai.TypeString},
-				},
-				Required: []string{"name"},
-				AnyOf: []*genai.Schema{
-					{Type: genai.TypeString},
-					{Type: genai.TypeInteger},
-				},
-			},
-			want: map[string]any{
-				"properties": map[string]any{
-					"name": map[string]any{"type": "string"},
-				},
-				"required": []any{"name"},
-				"anyOf": []any{
-					map[string]any{"type": "string"},
-					map[string]any{"type": "integer"},
-				},
-			},
-		},
-		{
-			name: "object anyOf of objects and unspecified types keeps object type",
-			schema: &genai.Schema{
-				Type: genai.TypeObject,
-				AnyOf: []*genai.Schema{
-					{Type: genai.TypeObject, Required: []string{"a"}},
-					{Type: genai.TypeUnspecified},
-					{},
-				},
-			},
-			want: map[string]any{
-				"type": "object",
-				"anyOf": []any{
-					map[string]any{"type": "object", "required": []any{"a"}},
-					map[string]any{},
-					map[string]any{},
-				},
-			},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := geminiToJSONSchema(tc.schema)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("geminiToJSONSchema() error = %v, wantErr %v", err, tc.wantErr)
-			}
-			if tc.wantErr {
-				return
-			}
-			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("geminiToJSONSchema() mismatch (-want +got):\n%s", diff)
-			}
-		})
 	}
 }

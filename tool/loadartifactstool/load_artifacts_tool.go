@@ -33,6 +33,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -66,6 +67,13 @@ func (t *artifactsTool) Description() string {
 // IsLongRunning implements tool.Tool.
 func (t *artifactsTool) IsLongRunning() bool {
 	return false
+}
+
+var _ tooltype.Reporter = (*artifactsTool)(nil)
+
+// GenAIToolType reports the tool's semantic convention type.
+func (*artifactsTool) GenAIToolType() tooltype.Type {
+	return tooltype.Datastore
 }
 
 // Declaration returns the GenAI FunctionDeclaration for the load_artifacts tool.

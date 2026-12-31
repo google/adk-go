@@ -26,6 +26,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -50,6 +51,8 @@ var (
 	executeSQLDescription string
 	//go:embed descriptions/execute_sql_write_mode.txt
 	executeSQLWriteModeDescription string
+	//go:embed descriptions/execute_sql_protected_write_mode.txt
+	executeSQLProtectedWriteModeDescription string
 )
 
 // New returns a toolset with the BigQuery metadata tools, list_dataset_ids,
@@ -87,8 +90,11 @@ func New(ctx context.Context, cfg Config) (tool.Toolset, error) {
 		kmsKeyName:       cfg.KMSKeyName,
 	}
 	sqlDescription := executeSQLDescription
-	if cfg.WriteMode == WriteModeAllowed {
+	switch cfg.WriteMode {
+	case WriteModeAllowed:
 		sqlDescription = executeSQLWriteModeDescription
+	case WriteModeProtected:
+		sqlDescription = executeSQLProtectedWriteModeDescription
 	}
 
 	var errs []error
@@ -135,6 +141,7 @@ type bigQuery struct {
 	labels           map[string]string
 	writeMode        WriteMode
 	kmsKeyName       string
+	sessions         sessionCache
 }
 
 func (b *bigQuery) project(id string) string { return orDefault(id, b.defaultProjectID) }
@@ -189,6 +196,14 @@ type nullDefaultsTool struct {
 // flow calls what is registered on the request.
 func (t *nullDefaultsTool) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
 	return toolutils.PackTool(req, t)
+}
+
+var _ tooltype.Reporter = (*nullDefaultsTool)(nil)
+
+// GenAIToolType reports the tool's semantic convention type, overriding the
+// wrapped function tool because BigQuery tools call an external API.
+func (*nullDefaultsTool) GenAIToolType() tooltype.Type {
+	return tooltype.Extension
 }
 
 // Run drops null defaulted arguments and runs the wrapped tool.

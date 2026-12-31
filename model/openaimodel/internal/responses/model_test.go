@@ -15,6 +15,7 @@
 package responses
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"github.com/openai/openai-go/v3"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 
 	"github.com/openai/openai-go/v3/option"
@@ -1566,30 +1568,136 @@ func TestModel_GenerateStream_TerminalToolCallsAreAuthoritative(t *testing.T) {
 		}
 	})
 
-	t.Run("a streamed call restores onto one item only", func(t *testing.T) {
-		// Both items resolve to the single call that streamed, and which of
-		// them the model wrote those arguments for is unknowable. Restoring
-		// onto both would report two calls under one ID, hand a second
-		// dispatch input meant for one, and let a caller editing either edit
-		// the other's map — plugin/functioncallmodifier deletes from it in
-		// place.
+	t.Run("an additional call does not borrow from a same-name stream", func(t *testing.T) {
+		const body = `{"id":"resp_1","model":"stream-model","status":"completed","output":[` +
+			`{"type":"function_call","name":"get_weather","call_id":"call_1"},` +
+			`{"type":"function_call","name":"get_weather","call_id":"call_2","arguments":"{\"city\":\"NY\"}"}]}`
+		// Without a streamed call ID, the name alone cannot distinguish the
+		// terminal calls. Only call_2 states the arguments it streamed.
+		got, err := runStream(t, evCreated,
+			`{"type":"response.output_item.added","item":{"id":"f2","type":"function_call","name":"get_weather"}}`,
+			evArgs2, `{"type":"response.completed","response":`+body+`}`)
+		if err != nil {
+			t.Fatalf("streaming failed with error type %T", err)
+		}
+		calls := functionCalls(assertTurnShape(t, got))
+		if len(calls) != 2 {
+			t.Fatalf("final call count = %d, want 2", len(calls))
+		}
+		if len(calls[0].Args) != 0 {
+			t.Errorf("first call has %d arguments, want 0", len(calls[0].Args))
+		}
+		blocked, err := runBlocking(t, body)
+		if err != nil {
+			t.Fatalf("blocking failed with error type %T", err)
+		}
+		if !cmp.Equal(functionCalls(blocked[len(blocked)-1]), calls) {
+			t.Error("streaming calls differ from blocking")
+		}
+	})
+
+	t.Run("a shared item ID identifies a same-name call without a streamed call ID", func(t *testing.T) {
+		const added = `{"type":"response.output_item.added","item":{"id":"f2","type":"function_call","name":"get_weather"}}`
+		const matched = `{"type":"function_call","id":"f2","call_id":"call_2","name":"get_weather"`
+		const extra = `{"type":"function_call","id":"f1","call_id":"call_1","name":"get_weather"}`
+		for _, tc := range []struct {
+			name      string
+			stream    []string
+			first     string
+			second    string
+			matchedAt int
+			otherID   string
+		}{
+			{
+				name:    "missing arguments",
+				stream:  []string{evCreated, added, evArgs2},
+				first:   matched + `}`,
+				second:  extra,
+				otherID: "call_1",
+			},
+			{
+				name: "malformed arguments and an earlier positional candidate",
+				stream: []string{
+					evCreated, added, evArgs2,
+					`{"type":"response.output_item.added","item":{"id":"f3","type":"function_call","name":"lookup","call_id":"call_3"}}`,
+					`{"type":"response.function_call_arguments.done","item_id":"f3","arguments":"{}"}`,
+				},
+				first:     extra,
+				second:    matched + `,"arguments":"{"}`,
+				matchedAt: 1,
+				otherID:   "call_1",
+			},
+			{
+				name:      "earlier call matches the fallback string and tool name",
+				stream:    []string{evCreated, added, evArgs2},
+				first:     `{"type":"function_call","id":"f1","call_id":"f2","name":"get_weather"}`,
+				second:    `{"type":"function_call","id":"f2","call_id":"call_2"}`,
+				matchedAt: 1,
+				otherID:   "f2",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				completed := `{"type":"response.completed","response":{"id":"resp_1","model":"stream-model","status":"completed",` +
+					`"output":[` + tc.first + `,` + tc.second + `]}}`
+				got, err := runStream(t, append(tc.stream, completed)...)
+				if err != nil {
+					t.Fatalf("streaming failed with error type %T", err)
+				}
+				calls := functionCalls(assertTurnShape(t, got))
+				if len(calls) != 2 {
+					t.Fatalf("final call count = %d, want 2", len(calls))
+				}
+				identified, other := calls[tc.matchedAt], calls[1-tc.matchedAt]
+				if identified.ID != "call_2" || identified.Name != "get_weather" || !cmp.Equal(identified.Args, map[string]any{"city": "NY"}) {
+					t.Error("call with the shared item ID did not retain the streamed arguments and terminal call ID")
+				}
+				if other.ID != tc.otherID || len(other.Args) != 0 {
+					t.Error("additional call did not retain its terminal ID and empty arguments")
+				}
+			})
+		}
+	})
+
+	t.Run("an item ID collision does not take arguments from an explicit call ID", func(t *testing.T) {
+		got, err := runStream(t, evCreated,
+			`{"type":"response.output_item.added","item":{"id":"f1","type":"function_call","name":"get_weather","call_id":"f2"}}`,
+			evArgs1, evArgs2,
+			`{"type":"response.completed","response":{"id":"resp_1","model":"stream-model","status":"completed",`+
+				`"output":[{"type":"function_call","id":"f1","name":"get_weather","call_id":"f2"},`+
+				`{"type":"function_call","id":"f2","name":"get_weather","call_id":"call_2"}]}}`)
+		if err != nil {
+			t.Fatalf("streaming failed with error type %T", err)
+		}
+		calls := functionCalls(assertTurnShape(t, got))
+		if len(calls) != 2 {
+			t.Fatalf("final call count = %d, want 2", len(calls))
+		}
+		if calls[0].ID != "f2" || !cmp.Equal(calls[0].Args, map[string]any{"city": "SF"}) {
+			t.Error("the call with an explicit ID did not retain its arguments")
+		}
+		if calls[1].ID != "call_2" || len(calls[1].Args) != 0 {
+			t.Error("the second call did not retain its terminal ID and empty arguments")
+		}
+	})
+
+	t.Run("an ambiguous tool name does not restore unstated fields", func(t *testing.T) {
+		// One call streamed, but neither terminal item identifies which one
+		// it was. Picking the first would make its fields depend on ordering.
 		got, err := runStream(t, evCreated, evAdded1, evArgs1,
 			`{"type":"response.completed","response":{"id":"resp_1","model":"stream-model","status":"completed",`+
 				`"output":[{"type":"function_call","name":"get_weather"},`+
 				`{"type":"function_call","name":"get_weather"}]}}`)
 		if err != nil {
-			t.Fatalf("streaming err = %v", err)
-		}
-		want := []*genai.FunctionCall{
-			{Name: "get_weather", ID: "call_1", Args: map[string]any{"city": "SF"}},
-			{Name: "get_weather", Args: map[string]any{}},
+			t.Fatalf("streaming failed with error type %T", err)
 		}
 		calls := functionCalls(assertTurnShape(t, got))
-		if diff := cmp.Diff(want, calls); diff != "" {
-			t.Errorf("streamed function calls mismatch (-want +got):\n%s", diff)
+		if len(calls) != 2 {
+			t.Fatalf("final call count = %d, want 2", len(calls))
 		}
-		if len(calls) == 2 && &calls[0].Args == &calls[1].Args {
-			t.Error("the two calls share one arguments map")
+		for i, call := range calls {
+			if call.ID != "" || len(call.Args) != 0 {
+				t.Errorf("call %d has ID set=%t and %d arguments, want neither", i, call.ID != "", len(call.Args))
+			}
 		}
 	})
 
@@ -2541,4 +2649,82 @@ func newTestModel(modelName string, cfg *testClientConfig) model.LLM {
 	}
 	client := openai.NewClient(opts...)
 	return New(&client, modelName)
+}
+
+// TestModel_GenerateContent_AppendsContinuationAfterModelTurn checks that a
+// request ending on a model turn goes out with a trailing user message, which
+// a LoopAgent's later iterations need, and that one ending on a user turn is
+// sent unchanged.
+func TestModel_GenerateContent_AppendsContinuationAfterModelTurn(t *testing.T) {
+	call := &genai.Content{Role: string(genai.RoleModel), Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "lookup", Args: map[string]any{}}},
+	}}
+	tests := []struct {
+		name      string
+		contents  []*genai.Content
+		wantTypes []string
+	}{
+		{
+			name:      "ends on model text",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), genai.NewContentFromText("ok", genai.RoleModel)},
+			wantTypes: []string{"message", "message", "message"},
+		},
+		{
+			name:      "ends on function call",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), call},
+			wantTypes: []string{"message", "function_call", "message"},
+		},
+		{
+			name:      "ends on user turn",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+			wantTypes: []string{"message"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body []byte
+			server := newLoopbackServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, bodyCompleted)
+			}))
+			llm := newTestModel(openai.ChatModelGPT4oMini, &testClientConfig{
+				APIKey:     "test",
+				BaseURL:    server.URL + "/v1",
+				HTTPClient: server.Client(),
+			})
+			for _, err := range llm.GenerateContent(t.Context(), &model.LLMRequest{Contents: tt.contents}, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() err = %v", err)
+				}
+			}
+			var sent struct {
+				Input []struct {
+					Type    string `json:"type"`
+					Role    string `json:"role"`
+					Content any    `json:"content"`
+				} `json:"input"`
+			}
+			if err := json.Unmarshal(body, &sent); err != nil {
+				t.Fatalf("decoding request body: %v", err)
+			}
+			var gotTypes []string
+			for _, item := range sent.Input {
+				typ := item.Type
+				if typ == "" {
+					typ = "message"
+				}
+				gotTypes = append(gotTypes, typ)
+			}
+			if diff := cmp.Diff(tt.wantTypes, gotTypes); diff != "" {
+				t.Fatalf("input item types (-want +got):\n%s", diff)
+			}
+			if len(tt.wantTypes) > 1 {
+				last := sent.Input[len(sent.Input)-1]
+				if last.Role != "user" || last.Content != converters.ContinuationPrompt {
+					t.Errorf("last input item = {role: %q, content: %v}, want the user continuation prompt", last.Role, last.Content)
+				}
+			}
+		})
+	}
 }

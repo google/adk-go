@@ -72,15 +72,23 @@ func EventToMessage(event *session.Event) (*a2a.Message, error) {
 }
 
 // ToSessionEvent converts the provided a2a event to session event authored by the agent running in the provided invocation context.
+// File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy], which denies them unless the
+// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
+// Peer adk_escalate metadata is copied into Actions.Escalate, which can
+// trigger control-flow actions in enclosing agents, such as ending loops or
+// parallel execution early, or propagate upstream. Clear Actions.Escalate or
+// set DisallowEscalate on remoteagent.A2AConfig for untrusted peers.
 func ToSessionEvent(ctx agent.InvocationContext, event a2a.Event) (*session.Event, error) {
 	return ToSessionEventWithParts(ctx, event, nil)
 }
 
 // ToSessionEventWithParts converts the provided a2a event to session event with custom part converter.
+// With a nil partConverter, file URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy].
+// Peer adk_escalate metadata is copied into Actions.Escalate; see [ToSessionEvent].
 func ToSessionEventWithParts(ctx agent.InvocationContext, event a2a.Event, partConverter A2APartConverter) (*session.Event, error) {
 	if partConverter == nil {
 		partConverter = func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) (*genai.Part, error) {
-			return ToGenAIPart(part)
+			return ToGenAIPartWithPolicy(ctx, part, nil)
 		}
 	}
 	switch v := event.(type) {
@@ -91,7 +99,7 @@ func ToSessionEventWithParts(ctx agent.InvocationContext, event a2a.Event, partC
 		return messageToEvent(ctx, v, partConverter)
 
 	case *a2a.TaskArtifactUpdateEvent:
-		if len(v.Artifact.Parts) == 0 {
+		if v.Artifact == nil || len(v.Artifact.Parts) == 0 {
 			return nil, nil
 		}
 		if IsPartial(v.Metadata) && v.LastChunk {
@@ -218,7 +226,7 @@ func artifactUpdateEventToEvent(ctx agent.InvocationContext, update *a2a.TaskArt
 	if ctx == nil {
 		return nil, fmt.Errorf("InvocationContext not provided")
 	}
-	if update == nil {
+	if update == nil || update.Artifact == nil {
 		return nil, nil
 	}
 
@@ -241,6 +249,9 @@ func taskToEvent(ctx agent.InvocationContext, task *a2a.Task, partConverter A2AP
 	var parts []*genai.Part
 	var longRunningToolIDs []string
 	for _, artifact := range task.Artifacts {
+		if artifact == nil {
+			continue
+		}
 		allParts, err := convertParts(ctx, task, artifact.Parts, partConverter)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert artifact parts: %w", err)

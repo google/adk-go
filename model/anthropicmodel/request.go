@@ -29,6 +29,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -63,6 +64,10 @@ func (m *anthropicModel) buildMessageParams(
 	}
 
 	systemBlocks = applyCacheBreakpoints(m.promptCache, systemBlocks, messages, tools)
+	// Appended after the cache breakpoints, so the breakpoint stays on the
+	// last block of the conversation rather than on this synthetic turn,
+	// which the next request will not repeat.
+	messages = appendContinuation(messages)
 
 	outputConfig, unwrapOutput, err := buildOutputConfigParam(m.effort, req.Config)
 	if err != nil {
@@ -76,7 +81,7 @@ func (m *anthropicModel) buildMessageParams(
 		System:       systemBlocks,
 		Tools:        tools,
 		ToolChoice:   toolChoice,
-		Thinking:     buildThinkingParam(req.Config),
+		Thinking:     buildThinkingParam(modelID, req.Config),
 		OutputConfig: outputConfig,
 	}
 
@@ -113,6 +118,19 @@ func (m *anthropicModel) buildMessageParams(
 	return params, reqOpts, unwrapOutput, nil
 }
 
+// appendContinuation appends a user turn with converters.ContinuationPrompt
+// when messages end on an assistant turn. Claude rejects a conversation that
+// ends on an assistant message for models without prefill support, which a
+// LoopAgent's later iterations and sub-agent hand-offs produce. adk-python
+// appends the same turn (models/anthropic_llm.py, via
+// BaseLlm._maybe_append_user_content).
+func appendContinuation(messages []anthropic.MessageParam) []anthropic.MessageParam {
+	if len(messages) == 0 || messages[len(messages)-1].Role != anthropic.MessageParamRoleAssistant {
+		return messages
+	}
+	return append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(converters.ContinuationPrompt)))
+}
+
 func buildSystemBlocks(cfg *genai.GenerateContentConfig) []anthropic.TextBlockParam {
 	if cfg == nil || cfg.SystemInstruction == nil {
 		return nil
@@ -123,12 +141,12 @@ func buildSystemBlocks(cfg *genai.GenerateContentConfig) []anthropic.TextBlockPa
 			texts = append(texts, part.Text)
 		}
 	}
-	if len(texts) == 0 {
+	text := strings.Join(texts, "\n\n")
+	if strings.TrimSpace(text) == "" {
+		// Claude rejects a system text block that is empty or only whitespace.
 		return nil
 	}
-	return []anthropic.TextBlockParam{
-		{Text: strings.Join(texts, "\n\n")},
-	}
+	return []anthropic.TextBlockParam{{Text: text}}
 }
 
 func toClaudeRole(role string) anthropic.MessageParamRole {
@@ -164,6 +182,15 @@ func (m *anthropicModel) buildMessages(
 		}
 		role := toClaudeRole(content.Role)
 		blocks, droppedReasons, hadEmptyText := m.convertContentParts(ctx, modelID, role, content.Parts, sanitizer)
+
+		if onlyBlankText(blocks) {
+			if role == anthropic.MessageParamRoleAssistant && len(droppedReasons) == 0 {
+				// Not an error even for the newest turn, or a LoopAgent
+				// would fail on the iteration after a blank reply.
+				continue
+			}
+			blocks, hadEmptyText = nil, true
+		}
 
 		if len(blocks) == 0 && hadEmptyText && len(droppedReasons) == 0 && role == anthropic.MessageParamRoleUser {
 			blocks = append(blocks, anthropic.NewTextBlock("."))
@@ -210,6 +237,19 @@ func (m *anthropicModel) buildMessages(
 	}
 
 	return messages, nil
+}
+
+// onlyBlankText reports whether blocks holds text and nothing else, all of it
+// whitespace. Claude rejects a message like that, and one in the history fails
+// every later request. It accepts whitespace beside other blocks, so that is
+// sent unchanged. adk-python (models/anthropic_llm.py) handles only empty text.
+func onlyBlankText(blocks []anthropic.ContentBlockParamUnion) bool {
+	for _, b := range blocks {
+		if b.OfText == nil || strings.TrimSpace(b.OfText.Text) != "" {
+			return false
+		}
+	}
+	return len(blocks) > 0
 }
 
 func isThinkingBlock(b anthropic.ContentBlockParamUnion) bool {

@@ -1,0 +1,34 @@
+{
+  "operationId": "createInvoice",
+  "summary": "Creates an invoice for a customer.",
+  "requestBody": {
+    "required": true,
+    "content": {
+      "application/json": {
+        "schema": {
+          "type": "object",
+          "required": ["customer", "amount", "currency"],
+          "properties": {
+            "customer": {
+              "type": "string",
+              "description": "Name of the customer to bill."
+            },
+            "amount": {
+              "type": "number",
+              "description": "Amount to bill, in the currency given."
+            },
+            "currency": {
+              "type": "string",
+              "description": "ISO 4217 currency code, for example \"EUR\"."
+            }
+          }
+        }
+      }
+    }
+  },
+  "responses": {
+    "201": {
+      "description": "The invoice that was created."
+    }
+  }
+}

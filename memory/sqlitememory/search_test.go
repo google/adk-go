@@ -296,6 +296,8 @@ func TestExtractTokens(t *testing.T) {
 		{name: "split mixed script runs", query: "Oolong乌龙", want: []string{"oolong", "乌龙"}},
 		{name: "keep internal marks", query: "ข้าว", want: []string{"ข้าว"}},
 		{name: "drop leading marks", query: "\u0301\u0e02 \u2764\ufe0f", want: []string{"\u0e02"}},
+		{name: "keep keycap whole", query: "1\ufe0f\u20e3", want: []string{"1\ufe0f\u20e3"}},
+		{name: "keep uncomposed Latin marks", query: "o\u0323\u0300ro\u0323\u0300", want: []string{"\u1ecd\u0300r\u1ecd\u0300"}},
 		{name: "keep LIKE wildcards in tokens", query: "user_id 100%", want: []string{"user_id", "100%"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

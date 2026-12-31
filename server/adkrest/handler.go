@@ -36,6 +36,7 @@ import (
 	"google.golang.org/adk/v2/server/adkrest/internal/services"
 	"google.golang.org/adk/v2/server/authn"
 	"google.golang.org/adk/v2/server/authz"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -97,6 +98,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 
 	sessionsController := controllers.NewSessionsAPIController(cfg.SessionService)
 	sessionsController.WithAuthorizer(authorizer)
+	sessionsController.WithFileURIPolicy(cfg.FileURIPolicy)
 
 	artifactsController := controllers.NewArtifactsAPIController(cfg.ArtifactService)
 	artifactsController.WithAuthorizer(authorizer)
@@ -112,6 +114,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			PluginConfig:    cfg.PluginConfig,
 			Compaction:      cfg.Compaction,
 			Authorizer:      authorizer,
+			FileURIPolicy:   cfg.FileURIPolicy,
 			// The middleware below already refuses a disallowed Origin, but the
 			// upgrader would then apply gorilla's default check on top and
 			// refuse an origin we just allowed. Giving it ours settles both
@@ -228,6 +231,22 @@ type ServerConfig struct {
 	// it on a server reachable from an untrusted network: this API is
 	// unauthenticated, and its endpoints read and drive whole agent sessions.
 	AllowedOrigins []string
+
+	// FileURIPolicy decides which file URIs in a caller's message reach the
+	// model: the messages of /run, /run_sse and /run_live, and the events of a
+	// session created with POST .../sessions. A model backend fetches a file
+	// URI with the agent's own credentials, so a URI the caller chose could
+	// otherwise have the model read anything the agent can read. A denied file
+	// part reaches the model as a text placeholder. See
+	// [fileuri.Policy].
+	//
+	// When nil, every file URI is denied, unless the ADK_ALLOW_ALL_FILE_URIS
+	// environment variable is "1" or "true". Use [fileuri.AllowPrefixes]
+	// for a frontend that sends links to files every caller may read. A denial
+	// still answers 200 and is not logged; it adds an event to the request's
+	// span only when HTTP tracing middleware started one, so the placeholder
+	// text stored in the session is often its only trace.
+	FileURIPolicy *fileuri.Policy
 
 	// BindHost is the address the caller will bind this server to.
 	//

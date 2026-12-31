@@ -61,15 +61,7 @@ func collectPendingInterrupts(events []*session.Event) []pendingInterrupt {
 		for _, id := range ev.LongRunningToolIDs {
 			lr[id] = struct{}{}
 		}
-		c := ev.Content
-		if c == nil {
-			continue
-		}
-		for _, p := range c.Parts {
-			fc := p.FunctionCall
-			if fc == nil {
-				continue
-			}
+		for fc := range ev.FunctionCalls() {
 			if _, isInterrupt := lr[fc.ID]; !isInterrupt {
 				continue
 			}
@@ -87,9 +79,9 @@ func collectPendingInterrupts(events []*session.Event) []pendingInterrupt {
 	return out
 }
 
-// renderInterruptPrompt prints the pending interrupt and a
-// "User -> " input prompt to stdout. The caller reads the user's
-// reply and passes it to buildInterruptResponse.
+// renderInterruptPrompt prints the pending interrupt to stdout. The
+// caller prompts for the user's reply and passes it to
+// buildInterruptResponse.
 func renderInterruptPrompt(p pendingInterrupt) {
 	switch p.name {
 	case workflow.WorkflowInputFunctionCallName:
@@ -99,7 +91,6 @@ func renderInterruptPrompt(p pendingInterrupt) {
 	default:
 		renderGenericInterruptPrompt(p.name, p.args)
 	}
-	fmt.Print("User -> ")
 }
 
 // buildInterruptResponse converts the operator's one-line input

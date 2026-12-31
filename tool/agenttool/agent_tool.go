@@ -178,12 +178,21 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	stateMap := make(map[string]any)
+	var tempState map[string]any
 
 	for k, v := range toolCtx.State().All() {
 		// Filter out adk internal states.
-		if !strings.HasPrefix(k, "_adk") {
-			stateMap[k] = v
+		if strings.HasPrefix(k, "_adk") {
+			continue
 		}
+		if strings.HasPrefix(k, session.KeyPrefixTemp) {
+			if tempState == nil {
+				tempState = make(map[string]any)
+			}
+			tempState[k] = v
+			continue
+		}
+		stateMap[k] = v
 	}
 
 	subSession, err := sessionService.Create(toolCtx, &session.CreateRequest{
@@ -213,6 +222,10 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		labels = rc.Labels
 	}
 
+	var runOpts []runner.RunOption
+	if len(tempState) > 0 {
+		runOpts = append(runOpts, runner.WithStateDelta(tempState))
+	}
 	// TODO(dpasiukevich): verify agent loop termination.
 	// Only this sub-runner keeps the calling run's plugins, so they also see
 	// the sub-agent's agents, models and tools.
@@ -221,7 +234,7 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		MaxLLMCalls:   maxLLMCalls,
 		HTTPOptions:   httpOptions,
 		Labels:        labels,
-	})
+	}, runOpts...)
 
 	var lastEvent *session.Event
 	// Long-running calls that are never answered before the run ends (e.g. a

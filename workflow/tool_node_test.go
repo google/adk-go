@@ -741,9 +741,8 @@ func TestToolNode_PanicOnEmitsOwnSpanNode(t *testing.T) {
 // the parallel worker — marks the node's invoke_node span failed with the
 // node's error. A tool panic must not record onto that span a second time
 // (a duplicate exception event, and a status the runner's record overwrites),
-// and must reach the runner as an error, not as a panic: the scheduler's
-// recovery would drop the *toolinternal.PanicError, and nothing recovers the
-// parallel worker's goroutine.
+// and must reach the runner as an error, not as a panic: the recovery in the
+// scheduler and the parallel worker would drop the *toolinternal.PanicError.
 func TestToolNode_PanicUnderRunners(t *testing.T) {
 	runners := []struct {
 		name string

@@ -27,7 +27,7 @@ import (
 func WithoutPartialArtifacts(artifacts []*a2a.Artifact) []*a2a.Artifact {
 	var result []*a2a.Artifact
 	for _, artifact := range artifacts {
-		if IsPartial(artifact.Metadata) {
+		if artifact == nil || IsPartial(artifact.Metadata) {
 			continue
 		}
 		result = append(result, artifact)

@@ -445,8 +445,9 @@ func TestRunner_LlmAgent_OutputKeySchema_SingleOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("State().Get(resp) error = %v", err)
 	}
-	if saved != jsonResp {
-		t.Errorf("state[resp] = %v, want %q", saved, jsonResp)
+	savedMap, ok := saved.(map[string]any)
+	if !ok || savedMap["text"] != "ok" {
+		t.Errorf("state[resp] = %#v (%T), want parsed map with text=ok", saved, saved)
 	}
 }
 

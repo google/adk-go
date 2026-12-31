@@ -100,15 +100,12 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 			return
 		}
 		req.Contents = append(req.Contents, contents...)
-		// If the conversation history concludes on a model turn, inject a synthetic user
-		// continuation turn so the model keeps producing output rather than returning an
-		// empty response. (Mirrors maybeAppendUserContent in model/gemini and
-		// adk-python's _maybe_append_user_content.)
-		if len(req.Contents) > 0 {
-			if last := req.Contents[len(req.Contents)-1]; last != nil && last.Role != "user" {
-				req.Contents = append(req.Contents, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", "user"))
-			}
-		}
+		// A request that ends on a model turn is sent as built. The Gemini
+		// model (and Apigee, which delegates to it) appends a user
+		// continuation turn itself (model/gemini, maybeAppendUserContent), as
+		// adk-python does only inside its own model classes
+		// (models/base_llm.py _maybe_append_user_content), so plugins and other
+		// models see the contents ADK built.
 	}
 }
 
@@ -366,6 +363,46 @@ func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*sessi
 	return result, orphanRemnants
 }
 
+// idInEvent identifies the function call, or the function response, with the
+// given ID in the event at eventIdx. The ID alone does not, because a model may
+// use one ID for several calls of a session.
+type idInEvent struct {
+	id       string
+	eventIdx int
+}
+
+// functionResponseOwners returns, for each function response, the index of the
+// event with the call that it answers. As in adk-python, that is the newest call
+// before it with its ID. A response recorded before every call with its ID
+// belongs to the first one. Responses without a call are left out.
+func functionResponseOwners(events []*session.Event) map[idInEvent]int {
+	newestCallEventIdx := make(map[string]int)
+	for i, event := range slices.Backward(events) {
+		for _, call := range utils.FunctionCalls(utils.Content(event)) {
+			newestCallEventIdx[call.ID] = i
+		}
+	}
+	owners := make(map[idInEvent]int)
+	for i, event := range events {
+		content := utils.Content(event)
+		if content == nil {
+			continue
+		}
+		for _, part := range content.Parts {
+			switch {
+			case part == nil:
+			case part.FunctionCall != nil:
+				newestCallEventIdx[part.FunctionCall.ID] = i
+			case part.FunctionResponse != nil:
+				if owner, found := newestCallEventIdx[part.FunctionResponse.ID]; found {
+					owners[idInEvent{part.FunctionResponse.ID, i}] = owner
+				}
+			}
+		}
+	}
+	return owners
+}
+
 // dropOrphanedFunctionCalls removes function calls that no function response
 // in events answers, such as a call left behind by a turn interrupted before
 // its tool ran. Providers that require every call to be answered reject such
@@ -378,29 +415,21 @@ func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*sessi
 // Events carrying a dropped call are cloned, so the session history is not
 // modified, and an event left with no parts is removed.
 func dropOrphanedFunctionCalls(events []*session.Event) []*session.Event {
-	answered := make(map[string]struct{})
-	for _, event := range events {
-		for _, response := range utils.FunctionResponses(utils.Content(event)) {
-			if response.ID != "" {
-				answered[response.ID] = struct{}{}
-			}
-		}
-		for _, id := range event.LongRunningToolIDs {
-			answered[id] = struct{}{}
-		}
-	}
-
-	isOrphan := func(part *genai.Part) bool {
-		if part == nil || part.FunctionCall == nil || part.FunctionCall.ID == "" {
-			return false
-		}
-		_, found := answered[part.FunctionCall.ID]
-		return !found
+	answered := make(map[idInEvent]bool)
+	for response, callEventIdx := range functionResponseOwners(events) {
+		answered[idInEvent{response.id, callEventIdx}] = true
 	}
 
 	var orphanedIDs []string
 	result := make([]*session.Event, 0, len(events))
-	for _, event := range events {
+	for i, event := range events {
+		isOrphan := func(part *genai.Part) bool {
+			if part == nil || part.FunctionCall == nil || part.FunctionCall.ID == "" {
+				return false
+			}
+			id := part.FunctionCall.ID
+			return !answered[idInEvent{id, i}] && !slices.Contains(event.LongRunningToolIDs, id)
+		}
 		content := utils.Content(event)
 		if content == nil || !slices.ContainsFunc(content.Parts, isOrphan) {
 			result = append(result, event)
@@ -514,6 +543,16 @@ SearchLoop: // A label to allow breaking out of the nested loop
 		)
 	}
 
+	// When a later call uses one of these IDs again, only the order of the events
+	// tells which call a response belongs to. The responses then stay in place,
+	// and rearrangeEventsForFunctionResponsesInHistory pairs them.
+	reusedLater := slices.ContainsFunc(events[functionCallEventIdx+1:], func(event *session.Event) bool {
+		return slices.ContainsFunc(utils.FunctionCalls(event.Content), func(call *genai.FunctionCall) bool {
+			_, found := responseIDs[call.ID]
+			return found
+		})
+	})
+
 	// Collect function response events related to the matching call while
 	// preserving unrelated tool events that happened in between.
 	var responseEventsToMerge []*session.Event
@@ -545,7 +584,7 @@ SearchLoop: // A label to allow breaking out of the nested loop
 			}
 		}
 
-		if isRelated {
+		if isRelated && !reusedLater {
 			responseEventsToMerge = append(responseEventsToMerge, event)
 		} else {
 			resultEvents = append(resultEvents, event)
@@ -588,20 +627,39 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		return events, nil
 	}
 
-	// Create a map to store the index of the event containing each function response.
-	callIDToResponseEventIndex := make(map[string]int)
-	for i, event := range events {
-		responses := utils.FunctionResponses(event.Content)
-
-		if len(responses) > 0 {
-			for _, res := range responses {
-				callIDToResponseEventIndex[res.ID] = i
-			}
+	// A call takes the last response that belongs to it.
+	responseToCallEventIndex := functionResponseOwners(events)
+	callToResponseEventIndex := make(map[idInEvent]int)
+	for response, callEventIdx := range responseToCallEventIndex {
+		call := idInEvent{response.id, callEventIdx}
+		if index, found := callToResponseEventIndex[call]; !found || index < response.eventIdx {
+			callToResponseEventIndex[call] = response.eventIdx
 		}
 	}
 
+	// One response event can answer calls from several model turns, for example
+	// a client posting the results of two long running tools in one message.
+	// Each call event then takes only its own responses. Parts that answer no
+	// call go with the last call event that still uses that response event as
+	// its final answer, so they are not dropped when a later event supersedes
+	// another call's result.
+	responseToLastCallEventIndex := make(map[int]int)
+	for call, index := range callToResponseEventIndex {
+		responseToLastCallEventIndex[index] = max(responseToLastCallEventIndex[index], call.eventIdx)
+	}
+	responsesForCallEvent := func(responseEventIdx, callEventIdx int) *session.Event {
+		return filterParts(events[responseEventIdx], func(part *genai.Part) bool {
+			if part != nil && part.FunctionResponse != nil {
+				if owner, found := responseToCallEventIndex[idInEvent{part.FunctionResponse.ID, responseEventIdx}]; found {
+					return owner == callEventIdx
+				}
+			}
+			return responseToLastCallEventIndex[responseEventIdx] == callEventIdx
+		})
+	}
+
 	// Index of the last event when it is a function response, otherwise -1.
-	// Only a response event's index can appear in callIDToResponseEventIndex,
+	// Only a response event's index can appear in callToResponseEventIndex,
 	// so leaving this at -1 makes the relocation below a no-op for every
 	// history that does not end on a function response.
 	lastResponseEventIdx := -1
@@ -613,7 +671,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 	// answered by the last event; it is appended after everything else.
 	var resultEvents, tailEvents []*session.Event
 
-	for _, event := range events {
+	for i, event := range events {
 		// If the event contains responses, skip it. It will be handled
 		// when we process its corresponding call event.
 		if len(utils.FunctionResponses(event.Content)) > 0 {
@@ -637,7 +695,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		// Using a map[int]struct{} as a set.
 		responseEventIndicesSet := make(map[int]struct{})
 		for _, call := range calls {
-			if index, found := callIDToResponseEventIndex[call.ID]; found {
+			if index, found := callToResponseEventIndex[idInEvent{call.ID, i}]; found {
 				responseEventIndicesSet[index] = struct{}{}
 			}
 		}
@@ -650,7 +708,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		case 1:
 			// A single unique response event, so use it directly.
 			for index := range responseEventIndicesSet { // A trick to get the single key
-				pair = append(pair, events[index])
+				pair = append(pair, responsesForCallEvent(index, i))
 			}
 		default:
 			// Multiple response events exist for that function call so we merge them.
@@ -669,8 +727,8 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 
 			// Collect the actual event objects to be merged.
 			eventsToMerge := make([]*session.Event, len(sortedIndices))
-			for i, index := range sortedIndices {
-				eventsToMerge[i] = events[index]
+			for j, index := range sortedIndices {
+				eventsToMerge[j] = responsesForCallEvent(index, i)
 			}
 
 			// Merge the events into a single response.
@@ -689,6 +747,23 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 	}
 
 	return append(resultEvents, tailEvents...), nil
+}
+
+// filterParts returns event with only the parts that keep accepts. An event that
+// needs no change is returned as is.
+func filterParts(event *session.Event, keep func(*genai.Part) bool) *session.Event {
+	parts := make([]*genai.Part, 0, len(event.Content.Parts))
+	for _, part := range event.Content.Parts {
+		if keep(part) {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == len(event.Content.Parts) {
+		return event
+	}
+	filtered := cloneEvent(event)
+	filtered.Content.Parts = parts
+	return filtered
 }
 
 // mergeFunctionResponseEvents merges a list of function response events into one.
@@ -1205,6 +1280,10 @@ func copyPart(p *genai.Part) *genai.Part {
 	out.CodeExecutionResult = clone(p.CodeExecutionResult)
 	out.ExecutableCode = clone(p.ExecutableCode)
 	out.VideoMetadata = clone(p.VideoMetadata)
+	out.DocumentMetadata = clone(p.DocumentMetadata)
+	out.SpreadsheetMetadata = clone(p.SpreadsheetMetadata)
+	out.AudioMetadata = clone(p.AudioMetadata)
+	out.ImageMetadata = clone(p.ImageMetadata)
 	out.ToolCall = clone(p.ToolCall)
 	out.ToolResponse = clone(p.ToolResponse)
 	out.PartMetadata = maps.Clone(p.PartMetadata)
@@ -1240,6 +1319,10 @@ func isZeroPart(p *genai.Part) bool {
 		p.ExecutableCode == nil &&
 		p.CodeExecutionResult == nil &&
 		p.VideoMetadata == nil &&
+		p.DocumentMetadata == nil &&
+		p.SpreadsheetMetadata == nil &&
+		p.AudioMetadata == nil &&
+		p.ImageMetadata == nil &&
 		p.MediaResolution == nil &&
 		p.AudioTranscription == nil &&
 		p.SpeechMetadata == nil &&

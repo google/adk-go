@@ -55,6 +55,19 @@ func createTestEvent(author, contentText string, isFinal bool) *session.Event {
 }
 
 func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
+	outputSchema := &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{
+			"message":    {Type: genai.TypeString},
+			"confidence": {Type: genai.TypeNumber},
+		},
+		Required: []string{"message"},
+	}
+	longRunningCall := createTestEvent("test_agent", "", true)
+	longRunningCall.LongRunningToolIDs = []string{"call_1"}
+	skipSummarization := createTestEvent("test_agent", "", true)
+	skipSummarization.Actions.SkipSummarization = true
+
 	// Define the structure for our test cases
 	testCases := []struct {
 		name             string
@@ -62,6 +75,8 @@ func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
 		event            *session.Event
 		wantStateDelta   map[string]any
 		customEventParts []*genai.Part // For multi-part test
+		wantErr          bool
+		requireFinal     bool
 	}{
 		{
 			name:           "skips when event author differs from agentConfig name",
@@ -112,6 +127,28 @@ func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
 			wantStateDelta: map[string]any{},
 		},
 		{
+			name:        "skips final long-running tool call when validating OutputSchema",
+			agentConfig: Config{Name: "test_agent", OutputKey: "result", OutputSchema: outputSchema},
+			event:       longRunningCall,
+			customEventParts: []*genai.Part{
+				{Text: "I'll check"},
+				{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "read_state"}},
+			},
+			wantStateDelta: map[string]any{},
+			requireFinal:   true,
+		},
+		{
+			name:        "skips final tool response when validating OutputSchema",
+			agentConfig: Config{Name: "test_agent", OutputKey: "result", OutputSchema: outputSchema},
+			event:       skipSummarization,
+			customEventParts: []*genai.Part{
+				{Text: "Finished checking"},
+				{FunctionResponse: &genai.FunctionResponse{ID: "call_1", Name: "read_state"}},
+			},
+			wantStateDelta: map[string]any{},
+			requireFinal:   true,
+		},
+		{
 			name:           "skips when event has no content text",
 			agentConfig:    Config{Name: "test_agent", OutputKey: "result"},
 			event:          createTestEvent("test_agent", "", true),
@@ -143,7 +180,28 @@ func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
 			event:          createTestEvent("testagent", "Test response", true),
 			wantStateDelta: map[string]any{},
 		},
-		// TODO tests with OutputSchema
+		{
+			name:        "parses output matching OutputSchema",
+			agentConfig: Config{Name: "test_agent", OutputKey: "result", OutputSchema: outputSchema},
+			event:       createTestEvent("test_agent", `{"message":"hi","confidence":0.9}`, true),
+			wantStateDelta: map[string]any{
+				"result": map[string]any{"message": "hi", "confidence": 0.9},
+			},
+		},
+		{
+			name:           "rejects output that fails OutputSchema",
+			agentConfig:    Config{Name: "test_agent", OutputKey: "result", OutputSchema: outputSchema},
+			event:          createTestEvent("test_agent", "not json at all", true),
+			wantStateDelta: map[string]any{},
+			wantErr:        true,
+		},
+		{
+			name:           "rejects output missing a required OutputSchema field",
+			agentConfig:    Config{Name: "test_agent", OutputKey: "result", OutputSchema: outputSchema},
+			event:          createTestEvent("test_agent", `{"confidence":0.9}`, true),
+			wantStateDelta: map[string]any{},
+			wantErr:        true,
+		},
 	}
 
 	// Iterate over the test cases
@@ -152,6 +210,10 @@ func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
 			// --- Setup for specific cases ---
 			if tc.customEventParts != nil {
 				tc.event.Content = &genai.Content{Role: "model", Parts: tc.customEventParts}
+			}
+
+			if tc.requireFinal && !tc.event.IsFinalResponse() {
+				t.Fatal("test setup: tool turn must be classified as final")
 			}
 
 			// --- Execution ---
@@ -164,7 +226,9 @@ func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
 			if !ok {
 				t.Fatalf("failed to convert to llmagent")
 			}
-			createdLlmAgent.maybeSaveOutputToState(tc.event)
+			if err := createdLlmAgent.maybeSaveOutputToState(tc.event); (err != nil) != tc.wantErr {
+				t.Fatalf("maybeSaveOutputToState error = %v, wantErr %v", err, tc.wantErr)
+			}
 
 			// --- Assertion ---
 			gotStateDelta := tc.event.Actions.StateDelta

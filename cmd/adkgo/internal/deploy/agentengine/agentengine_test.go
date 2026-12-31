@@ -18,9 +18,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestGoVersionFromModFile(t *testing.T) {
@@ -283,6 +287,68 @@ func TestComputeFlags_AcceptsNonASCIIEntryPoint(t *testing.T) {
 	}
 }
 
+// TestComputeFlags_SplitsEntryPointWithHostSeparators guards the split of the
+// absolute entry point path on Windows, where filepath.Abs returns backslashes:
+// split on '/' alone, the whole path became the executable name and failed the
+// allowlist. The RUN line runs on Linux, so the path it carries must use
+// forward slashes whatever separator the user typed.
+func TestComputeFlags_SplitsEntryPointWithHostSeparators(t *testing.T) {
+	entryPoints := map[string]string{"forward slashes": "cmd/quickstart/main.go"}
+	if filepath.Separator == '\\' {
+		entryPoints["backslashes"] = `cmd\quickstart\main.go`
+	}
+	wantDir, err := filepath.Abs(filepath.Join("cmd", "quickstart"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir += string(filepath.Separator)
+	for name, entryPoint := range entryPoints {
+		t.Run(name, func(t *testing.T) {
+			resetFlags(t, entryPoint)
+			flags.agentEngine.serverPort = 8080
+
+			if err := flags.computeFlags(); err != nil {
+				t.Fatalf("computeFlags() = %v, want no error", err)
+			}
+			if flags.build.execFile != "main" {
+				t.Errorf("execFile = %q, want %q", flags.build.execFile, "main")
+			}
+			if flags.source.srcBasePath != wantDir {
+				t.Errorf("srcBasePath = %q, want %q", flags.source.srcBasePath, wantDir)
+			}
+			if err := flags.prepareDockerfile(); err != nil {
+				t.Fatalf("prepareDockerfile() = %v, want no error", err)
+			}
+			content, err := os.ReadFile(flags.build.dockerfileBuildPath)
+			if err != nil {
+				t.Fatalf("cannot read the generated Dockerfile: %v", err)
+			}
+			if want := "-o main cmd/quickstart/main.go\n"; !strings.Contains(string(content), want) {
+				t.Errorf("generated Dockerfile has no RUN line ending in %q:\n%s", want, content)
+			}
+		})
+	}
+}
+
+// TestComputeFlags_RejectionQuotesEntryPointAsTyped guards that a rejected
+// executable name is reported with --entry_point_path as the user typed it,
+// not with the forward slashes it is converted to for the RUN line.
+func TestComputeFlags_RejectionQuotesEntryPointAsTyped(t *testing.T) {
+	if filepath.Separator != '\\' {
+		t.Skip("only a backslash separator is converted")
+	}
+	const entryPoint = `cmd\my agent.go`
+	resetFlags(t, entryPoint)
+
+	err := flags.computeFlags()
+	if err == nil {
+		t.Fatal("computeFlags() = nil, want an error rejecting the executable name")
+	}
+	if want := fmt.Sprintf("derived from --entry_point_path %q", entryPoint); !strings.Contains(err.Error(), want) {
+		t.Errorf("computeFlags() error = %v, want it to contain %s", err, want)
+	}
+}
+
 // TestComputeFlags_RejectionLeavesNoTempDir pins the ordering of every check
 // that can fail against os.MkdirTemp. cleanTemp only runs after a fully
 // successful deploy, there is no defer, so a check that fires after the temp
@@ -367,6 +433,42 @@ func TestMemoryBankContextSpec_GenerationModel(t *testing.T) {
 	}
 }
 
+// TestUpdateAgentEngine_MemoryBank covers --mem_deploy with --agent_engine_id.
+// Agent Engine rejects an update whose mask names a field that ReasoningEngine
+// does not have, and then the new source code is not deployed either.
+func TestUpdateAgentEngine_MemoryBank(t *testing.T) {
+	resetFlags(t, "main.go")
+	flags.gcloud.projectName = "my-project"
+	flags.gcloud.region = "us-central1"
+	flags.agentEngine.agentEngineID = "my-engine"
+	flags.agentEngine.memoryBank.deploy = true
+	flags.agentEngine.memoryBank.ttl = 24 * time.Hour
+	if err := flags.computeFlags(); err != nil {
+		t.Fatalf("computeFlags() = %v, want no error", err)
+	}
+	if err := os.WriteFile(flags.build.archivePath, []byte("test archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	server := &environmentDeploymentServer{updated: make(chan *aiplatformpb.UpdateReasoningEngineRequest, 1)}
+	if err := flags.gcloudUpdateAgentEngine(environmentClientOptions(t, server)...); err != nil {
+		t.Fatalf("gcloudUpdateAgentEngine() = %v, want no error", err)
+	}
+	req := <-server.updated
+
+	wantMask := []string{"spec.source_code_spec", "spec.class_methods", "context_spec"}
+	if diff := cmp.Diff(wantMask, req.GetUpdateMask().GetPaths()); diff != "" {
+		t.Errorf("update mask mismatch (-want +got):\n%s", diff)
+	}
+	if !req.GetUpdateMask().IsValid(req.GetReasoningEngine()) {
+		t.Errorf("update mask %v names a field that ReasoningEngine does not have", req.GetUpdateMask().GetPaths())
+	}
+	ttl := req.GetReasoningEngine().GetContextSpec().GetMemoryBankConfig().GetTtlConfig().GetDefaultTtl().AsDuration()
+	if ttl != 24*time.Hour {
+		t.Errorf("Memory Bank TTL = %v, want %v", ttl, 24*time.Hour)
+	}
+}
+
 // TestPrepareDockerfile_EntryPointReachesRUNLine pins the reason
 // origEntryPointPath exists at all, and the reason it takes the stronger
 // validator: it is the raw --entry_point_path value, not the absolutised one,
@@ -405,5 +507,165 @@ func TestPrepareDockerfile_EntryPointReachesRUNLine(t *testing.T) {
 	want := "-o " + flags.build.execFile + " " + entryPoint
 	if !strings.HasSuffix(runLine, want) {
 		t.Errorf("RUN line = %q, want it to end with %q", runLine, want)
+	}
+}
+
+func TestSecretFlagIsRegistered(t *testing.T) {
+	f := agentEngineCmd.PersistentFlags().Lookup("secret")
+	if f == nil {
+		t.Fatal("agentengine command has no --secret flag for mapping Secret Manager secrets to env variables")
+	}
+	if got := f.Value.Type(); got != "stringArray" && got != "stringSlice" {
+		t.Errorf("--secret flag type = %q, want a repeatable string flag", got)
+	}
+}
+
+func TestParseSecrets(t *testing.T) {
+	got, err := parseSecrets([]string{"A=my-secret:latest", "B=s_2:3"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Name != "A" || got[0].SecretRef.Secret != "my-secret" || got[0].SecretRef.Version != "latest" ||
+		got[1].SecretRef.Secret != "s_2" || got[1].SecretRef.Version != "3" {
+		t.Errorf("unexpected result %v", got)
+	}
+	alias, err := parseSecrets([]string{"DB_PW=db_pw-2:prod-alias"}, nil)
+	if err != nil {
+		t.Fatalf("version alias rejected: %v", err)
+	}
+	if len(alias) != 1 || alias[0].SecretRef.Secret != "db_pw-2" || alias[0].SecretRef.Version != "prod-alias" {
+		t.Errorf("unexpected alias result %v", alias)
+	}
+	for _, bad := range []string{"A", "A=b", "=b:c", "A=:1", "A=b:", "A=s:1,B=t:2", "A=s:1\r", "A=s:1:2", "A=projects/p/secrets/s:3"} {
+		if _, err := parseSecrets([]string{bad}, nil); err == nil {
+			t.Errorf("parseSecrets(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestParseSecrets_RejectsInvalidNameAndDuplicates(t *testing.T) {
+	env := []*aiplatformpb.EnvVar{{Name: "NUM_WORKERS", Value: "1"}}
+	for _, bad := range [][]string{{"1A=s:1"}, {"A-B=s:1"}, {"NUM_WORKERS=s:1"}, {"A=s:1", "A=t:2"}} {
+		if _, err := parseSecrets(bad, env); err == nil {
+			t.Errorf("parseSecrets(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestComputeFlags_RejectsInvalidSecret(t *testing.T) {
+	resetFlags(t, "cmd/app/main.go")
+	parent := flags.build.tempDir
+	flags.agentEngine.secrets = []string{"bad"}
+	if err := flags.computeFlags(); err == nil {
+		t.Fatal("computeFlags() = nil, want an error for an invalid --secret")
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("rejected --secret left %d entries in the temp dir parent", len(entries))
+	}
+}
+
+func TestComputeFlags_RejectsSecretWithAgentEngineID(t *testing.T) {
+	resetFlags(t, "cmd/app/main.go")
+	parent := flags.build.tempDir
+	flags.agentEngine.agentEngineID = "123"
+	flags.agentEngine.secrets = []string{"API_KEY=my-secret:latest"}
+	if err := flags.computeFlags(); err == nil {
+		t.Fatal("computeFlags() = nil, want an error for --secret with --agent_engine_id")
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("rejected --secret left %d entries in the temp dir parent", len(entries))
+	}
+}
+
+func TestComputeFlags_RejectsSecretNameClashingWithEnv(t *testing.T) {
+	tests := []struct {
+		name       string
+		defaultEnv bool
+		env        []string
+		secrets    []string
+	}{
+		{name: "default", defaultEnv: true, secrets: []string{"NUM_WORKERS=s:1"}},
+		{name: "env flag", env: []string{"FOO=bar"}, secrets: []string{"FOO=s:1"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resetFlags(t, "cmd/app/main.go")
+			flags.agentEngine.defaultEnv = tc.defaultEnv
+			flags.agentEngine.env = tc.env
+			flags.agentEngine.secrets = tc.secrets
+			if err := flags.computeFlags(); err == nil {
+				t.Fatal("computeFlags() = nil, want an error for a --secret name that clashes with an environment variable")
+			}
+		})
+	}
+}
+
+func TestComputeFlags_AgentEngineIDWithoutSecret(t *testing.T) {
+	resetFlags(t, "cmd/app/main.go")
+	flags.agentEngine.agentEngineID = "123"
+	if err := flags.computeFlags(); err != nil {
+		t.Fatalf("computeFlags() = %v, want nil for --agent_engine_id without --secret", err)
+	}
+}
+
+func TestCreateRequest_SecretEnv(t *testing.T) {
+	resetFlags(t, "cmd/app/main.go")
+	flags.agentEngine.secrets = []string{"API_KEY=my-secret:latest"}
+	if err := flags.computeFlags(); err != nil {
+		t.Fatal(err)
+	}
+	req := flags.createRequest("parent", nil, nil)
+	got := req.ReasoningEngine.Spec.DeploymentSpec.SecretEnv
+	if len(got) != 1 || got[0].Name != "API_KEY" || got[0].SecretRef.Secret != "my-secret" || got[0].SecretRef.Version != "latest" {
+		t.Errorf("SecretEnv = %v, want API_KEY=my-secret:latest", got)
+	}
+}
+
+// TestCreateArchive_ArchiveArgumentHasNoDriveLetter guards against GNU tar
+// reading an absolute -f path such as C:\tmp\archive.tgz as host:file on
+// Windows. A fake tar on PATH rejects an absolute -f argument the way GNU tar
+// rejects a drive-letter one, so createArchive must pass a path relative to the
+// working directory it gives tar.
+func TestCreateArchive_ArchiveArgumentHasNoDriveLetter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as a fake tar")
+	}
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -czf) f="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$f" in
+  /*|*:*) echo "tar: Cannot connect to $f: resolve failed" >&2; exit 128 ;;
+esac
+: > "$f"
+`
+	if err := os.WriteFile(filepath.Join(binDir, "tar"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	tempDir := t.TempDir()
+	f := &deployAgentEngineFlags{}
+	f.source.sourceDir = t.TempDir()
+	f.build.tempDir = tempDir
+	f.build.archivePath = tempDir + "/archive.tgz"
+
+	if err := f.createArchive(); err != nil {
+		t.Fatalf("createArchive() = %v, want no error when tar rejects an absolute -f path", err)
+	}
+	if _, err := os.Stat(f.build.archivePath); err != nil {
+		t.Errorf("archive not written: %v", err)
 	}
 }

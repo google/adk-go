@@ -117,6 +117,9 @@ func (f OAuthFlows) MarshalJSON() ([]byte, error) {
 // order, as adk-python's OAuthGrantType.from_flow does. It returns "" when no
 // flow is set.
 func (f *OAuthFlows) GrantType() OAuthGrantType {
+	if f == nil {
+		return ""
+	}
 	switch {
 	case f.ClientCredentials != nil:
 		return OAuthGrantTypeClientCredentials

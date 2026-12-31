@@ -104,8 +104,37 @@ func (n *dynamicNode[IN, OUT]) Run(ctx agent.Context, input any) iter.Seq2[*sess
 			return
 		}
 
-		emit, consumerGone := makeEmit(yield, ctx)
-		sub := newDynamicSubScheduler(ctx, n.composePath(ctx), emit)
+		// The body and its RunNode children run under a context of this
+		// activation. When the body fails, panics, outlives that context,
+		// or returns an output its schema rejects, the node cancels it as
+		// it returns, so the children it left running end with its
+		// attempt and are not detached, however this node is nested or
+		// retried. Otherwise the context stays live for the detached
+		// children until the workflow cancels the node's context. A pause
+		// is not a failure: as in adk-python, the children of a paused
+		// body are detached.
+		activationCtx, cancel := ctx.WithAgentCancel()
+		// A consumer that stops reading the body's events has abandoned
+		// the activation, for example by rejecting an output: end it.
+		emit, finish := makeEmit(func(ev *session.Event, err error) bool {
+			if !yield(ev, err) {
+				cancel()
+				return false
+			}
+			return true
+		}, activationCtx)
+		sub := newDynamicSubScheduler(activationCtx, n.composePath(ctx), emit)
+		ds := sub.(*dynamicSubScheduler)
+		// Detach the body's running children and close emit before the
+		// node yields anything itself. A panicking body counts as failed.
+		failed := true
+		defer func() {
+			if failed {
+				cancel()
+			}
+			ds.bodyReturned(failed)
+			finish()
+		}()
 
 		outputForAncestors := sub.OutputForAncestors()
 		delta := &agent.CommonContextDelta{
@@ -113,10 +142,31 @@ func (n *dynamicNode[IN, OUT]) Run(ctx agent.Context, input any) iter.Seq2[*sess
 			SubScheduler:       &sub,
 			OutputForAncestors: &outputForAncestors,
 		}
-		orchestratorCtx := ctx.WithDelta(delta)
+		orchestratorCtx := activationCtx.WithDelta(delta)
 
 		out, err := n.fn(orchestratorCtx, typedInput, emit)
-		if consumerGone() {
+		failed = (err != nil && !errors.Is(err, ErrNodeInterrupted) && !errors.Is(err, ErrNodeWaitingForOutput)) ||
+			activationCtx.Err() != nil
+		if !failed && err == nil {
+			// The node's output is the delegated one when a child took
+			// over, else what the body returned. The consumer validates
+			// it too, and reports why.
+			var output any = out
+			if value, delegated := sub.DelegatedOutput(); delegated {
+				output = value
+			}
+			_, verr := n.ValidateOutput(output)
+			failed = verr != nil
+		}
+		if failed {
+			// Before bodyReturned, so no child can start between the two,
+			// and before finish: once emit is closed, a child's event it
+			// refuses for any other reason than this cancellation is
+			// detached.
+			cancel()
+		}
+		ds.bodyReturned(failed)
+		if finish() {
 			return
 		}
 		if err != nil {
@@ -131,7 +181,7 @@ func (n *dynamicNode[IN, OUT]) Run(ctx agent.Context, input any) iter.Seq2[*sess
 			if errors.Is(err, ErrNodeInterrupted) {
 				return
 			}
-			publishFailureInventory(ctx, n, sub.(*dynamicSubScheduler).childFailures())
+			publishFailureInventory(ctx, n, ds.childFailures())
 			yield(nil, err)
 			return
 		}
@@ -200,10 +250,9 @@ func (n *dynamicNode[IN, OUT]) composePath(parent agent.Context) string {
 	return n.Name()
 }
 
-// makeEmit wraps yield as an emit callback and reports whether the
-// consumer rejected an event. Contract: nil return = delivered,
-// non-nil = orchestrator must stop (calling yield after it returned
-// false is a runtime error per the iter spec).
+// makeEmit wraps yield as an emit callback. Contract: nil return =
+// delivered, non-nil = orchestrator must stop (calling yield after it
+// returned false is a runtime error per the iter spec).
 //
 // When yield returns false without ctx cancellation, return
 // context.Canceled as a stand-in.
@@ -212,14 +261,27 @@ func (n *dynamicNode[IN, OUT]) composePath(parent agent.Context) string {
 // children (see WithUseSubBranch) that all emit through this one
 // callback, and calling the same yield from multiple goroutines panics
 // the iterator and races the parent runNode's completion accumulator.
-func makeEmit(yield func(*session.Event, error) bool, parentCtx agent.Context) (func(*session.Event) error, func() bool) {
+//
+// The caller calls finish once the body returns, before it yields
+// anything itself, and also when the body panics. From then on the
+// node's iterator is ending, so emit no longer calls yield and returns
+// errEmitAfterReturn instead; a detached RunNode child's events are
+// then delivered through the workflow's detachedRuns (see
+// dynamicSubScheduler.forward). finish reports whether the consumer
+// had already rejected an event, in which case the caller must return
+// without yielding.
+func makeEmit(yield func(*session.Event, error) bool, parentCtx agent.Context) (emit func(*session.Event) error, finish func() (consumerGone bool)) {
 	var mu sync.Mutex
 	stopped := false
-	emit := func(ev *session.Event) error {
+	finished := false
+	emit = func(ev *session.Event) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if err := parentCtx.Err(); err != nil {
 			return err
+		}
+		if finished {
+			return errEmitAfterReturn
 		}
 		if stopped {
 			return context.Canceled
@@ -233,11 +295,11 @@ func makeEmit(yield func(*session.Event, error) bool, parentCtx agent.Context) (
 		}
 		return nil
 	}
-	consumerGone := func() bool {
+	finish = func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		// Once true, the caller must return without yielding again.
+		finished = true
 		return stopped
 	}
-	return emit, consumerGone
+	return emit, finish
 }

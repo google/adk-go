@@ -25,8 +25,10 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata"
+	compactiondata "google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/compaction"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/delegation"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/dynamicworkflow"
+	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/skillcall"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/streaming"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/toolcall"
 	"google.golang.org/adk/v2/runner"
@@ -47,8 +49,19 @@ const (
 func Run(t *testing.T, s testcasedata.Scenario) error {
 	t.Helper()
 	ctx := t.Context()
-	root, cfg := build(t, s)
+	r, sess, cfg := build(t, s)
 
+	msg := genai.NewContentFromText(prompt, genai.RoleUser)
+	for _, runErr := range r.Run(ctx, userID, sess.ID(), msg, cfg) {
+		if runErr != nil {
+			return runErr
+		}
+	}
+	return nil
+}
+
+func newDefaultRunner(t *testing.T, root agent.Agent) (*runner.Runner, session.Session) {
+	t.Helper()
 	sessSvc := session.InMemoryService()
 	r, err := runner.New(runner.Config{
 		AppName:        appName,
@@ -58,18 +71,11 @@ func Run(t *testing.T, s testcasedata.Scenario) error {
 	if err != nil {
 		t.Fatalf("runner.New: %v", err)
 	}
-	sess, err := sessSvc.Create(ctx, &session.CreateRequest{AppName: appName, UserID: userID})
+	sess, err := sessSvc.Create(t.Context(), &session.CreateRequest{AppName: appName, UserID: userID})
 	if err != nil {
 		t.Fatalf("session create: %v", err)
 	}
-
-	msg := genai.NewContentFromText(prompt, genai.RoleUser)
-	for _, runErr := range r.Run(ctx, userID, sess.Session.ID(), msg, cfg) {
-		if runErr != nil {
-			return runErr
-		}
-	}
-	return nil
+	return r, sess.Session
 }
 
 // Token usage the mock model reports, with counts from adk-python's
@@ -117,22 +123,31 @@ func textUsage(prompt, cached, candidates, thoughts int32) *genai.GenerateConten
 
 // Cases returns every case of every scenario build knows.
 func Cases() []testcasedata.Case {
-	return slices.Concat(toolcall.Matrix(), streaming.Matrix(), delegation.Matrix(), dynamicworkflow.Matrix())
+	return slices.Concat(toolcall.Matrix(), streaming.Matrix(), delegation.Matrix(), dynamicworkflow.Matrix(), compactiondata.Matrix(), skillcall.Matrix())
 }
 
-// build returns the root agent s runs, and the config to run it with.
-func build(t *testing.T, s testcasedata.Scenario) (agent.Agent, agent.RunConfig) {
+// build returns the runner, session, and run config s drives.
+func build(t *testing.T, s testcasedata.Scenario) (*runner.Runner, session.Session, agent.RunConfig) {
 	t.Helper()
 	switch s := s.(type) {
 	case toolcall.Scenario:
-		return newToolCall(t, s), agent.RunConfig{}
+		r, sess := newDefaultRunner(t, newToolCall(t, s))
+		return r, sess, agent.RunConfig{}
 	case streaming.Scenario:
-		return newStreaming(t), agent.RunConfig{StreamingMode: agent.StreamingModeSSE}
+		r, sess := newDefaultRunner(t, newStreaming(t))
+		return r, sess, agent.RunConfig{StreamingMode: agent.StreamingModeSSE}
 	case delegation.Scenario:
-		return newDelegation(t), agent.RunConfig{}
+		r, sess := newDefaultRunner(t, newDelegation(t))
+		return r, sess, agent.RunConfig{}
 	case dynamicworkflow.Scenario:
-		return newDynamicWorkflow(t, s), agent.RunConfig{}
+		r, sess := newDefaultRunner(t, newDynamicWorkflow(t, s))
+		return r, sess, agent.RunConfig{}
+	case compactiondata.Scenario:
+		return newCompactionScenario(t, s)
+	case skillcall.Scenario:
+		r, sess := newDefaultRunner(t, newSkillScenario(t, s))
+		return r, sess, agent.RunConfig{}
 	}
 	t.Fatalf("no scaffolding for scenario %T", s)
-	return nil, agent.RunConfig{}
+	return nil, nil, agent.RunConfig{}
 }
