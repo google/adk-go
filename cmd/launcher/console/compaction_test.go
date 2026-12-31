@@ -56,7 +56,7 @@ func (c *countingSummarizer) count() int {
 }
 
 // runConsole drives the console launcher over a scripted stdin and returns what
-// it printed.
+// it printed. args are the console command-line flags.
 //
 // The launcher reads os.Stdin directly, so the pipe is swapped in for the
 // duration. Closing the write end ends the loop the way EOF does in a terminal.
