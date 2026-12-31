@@ -27,6 +27,7 @@ import (
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 )
 
 var benchText = strings.Repeat("The quick brown fox jumps over the lazy dog. ", 8)
@@ -185,6 +186,85 @@ func BenchmarkBasicRequestProcessor(b *testing.B) {
 				for _, err := range basicRequestProcessor(ctx, req, &Flow{}) {
 					if err != nil {
 						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// benchPreprocessorContext builds an invocation context backed by an in-memory
+// session holding n events ending with a plain-text user event.
+func benchPreprocessorContext(b *testing.B, n int) agent.InvocationContext {
+	b.Helper()
+	svc := session.InMemoryService()
+	resp, err := svc.Create(b.Context(), &session.CreateRequest{
+		AppName: "bench_app",
+		UserID:  "bench_user",
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	sess := resp.Session
+	events := append(benchEvents(n-1, "agent"), &session.Event{
+		ID:           fmt.Sprintf("ev-%06d", n-1),
+		InvocationID: fmt.Sprintf("inv-%06d", (n-1)/2),
+		Timestamp:    time.Unix(1_700_000_000, 0).Add(time.Duration(n-1) * time.Second),
+		Author:       "user",
+		LLMResponse:  model.LLMResponse{Content: genai.NewContentFromText(benchText, genai.RoleUser)},
+	})
+	for _, ev := range events {
+		if err := svc.AppendEvent(b.Context(), sess, ev); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return newProbeContext(b, sess, "")
+}
+
+// BenchmarkAuthPreprocessor measures the no-credential-flow fast path when the
+// session ends with a plain-text user event.
+func BenchmarkAuthPreprocessor(b *testing.B) {
+	for _, n := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("events=%d", n), func(b *testing.B) {
+			ctx := benchPreprocessorContext(b, n)
+			req := &model.LLMRequest{}
+			flow := &Flow{}
+			b.ReportAllocs()
+			for b.Loop() {
+				for ev, err := range authPreprocessor(ctx, req, flow) {
+					if err != nil {
+						b.Fatal(err)
+					}
+					if ev != nil {
+						b.Fatal("unexpected event")
+					}
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkRequestConfirmationRequestProcessor measures the no-confirmation-flow
+// fast path with 20 registered tools when the session ends with a plain-text
+// user event.
+func BenchmarkRequestConfirmationRequestProcessor(b *testing.B) {
+	tools := make([]tool.Tool, 20)
+	for i := range tools {
+		tools[i] = &mockFunctionTool{name: fmt.Sprintf("tool_%d", i)}
+	}
+	for _, n := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("events=%d", n), func(b *testing.B) {
+			ctx := benchPreprocessorContext(b, n)
+			req := &model.LLMRequest{}
+			flow := &Flow{Tools: tools}
+			b.ReportAllocs()
+			for b.Loop() {
+				for ev, err := range RequestConfirmationRequestProcessor(ctx, req, flow) {
+					if err != nil {
+						b.Fatal(err)
+					}
+					if ev != nil {
+						b.Fatal("unexpected event")
 					}
 				}
 			}
