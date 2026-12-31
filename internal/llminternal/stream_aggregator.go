@@ -35,6 +35,10 @@ type streamingResponseAggregator struct {
 	citationMetadata  *genai.CitationMetadata
 	response          *model.LLMResponse
 
+	// currentThoughtSignature is the thought signature carried from a content
+	// part to the next function call. A call consumes it when it has none of
+	// its own, and consumes it either way so that it does not reach a later
+	// call.
 	currentThoughtSignature []byte
 
 	sequence             []*genai.Part
@@ -108,7 +112,9 @@ func (s *streamingResponseAggregator) aggregateResponse(llmResponse *model.LLMRe
 		if part == nil || reflect.ValueOf(*part).IsZero() {
 			continue
 		}
-		if len(part.ThoughtSignature) > 0 {
+		// A function call part carries its own signature. It must not seed the
+		// marker carried to the next call, or that call would inherit a copy.
+		if len(part.ThoughtSignature) > 0 && part.FunctionCall == nil {
 			s.currentThoughtSignature = part.ThoughtSignature
 		}
 		if part.Text != "" {
@@ -532,7 +538,14 @@ func (s *streamingResponseAggregator) flushFunctionCallToSequence() {
 		}
 		if s.currentFunctionThoughtSignature != nil {
 			fcPart.ThoughtSignature = s.currentFunctionThoughtSignature
+		} else if s.currentThoughtSignature != nil {
+			// A streamed call takes the carried signature when it has none of
+			// its own, as a complete call does.
+			fcPart.ThoughtSignature = s.currentThoughtSignature
 		}
+		// Emitting a call consumes the carried signature even when the call
+		// brought one of its own, so that it cannot move on to a later call.
+		s.currentThoughtSignature = nil
 
 		s.sequence = append(s.sequence, fcPart)
 	}
