@@ -37,6 +37,15 @@ func TestGCSWriterWrapperSetMetadata(t *testing.T) {
 	}
 }
 
+func TestGCSWriterWrapperSetChunkSize(t *testing.T) {
+	writer := &storage.Writer{}
+	wrapper := &gcsWriterWrapper{w: writer}
+	wrapper.SetChunkSize(4097)
+	if got := writer.ChunkSize; got != 4097 {
+		t.Errorf("writer.ChunkSize = %d, want 4097", got)
+	}
+}
+
 // TestObjectWrapperIfNotExist checks that the wrapper puts the does-not-exist
 // precondition on the wire. Everything else in this package tests against the
 // fake, so without this a wrapper that dropped the condition would still pass

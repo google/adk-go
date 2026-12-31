@@ -788,16 +788,32 @@ func writeArtifact(ctx context.Context, obj gcsObject, part *genai.Part, metadat
 
 	if part.InlineData != nil {
 		writer.SetContentType(part.InlineData.MIMEType)
+		setUploadChunkSize(writer, len(part.InlineData.Data))
 		if _, err := writer.Write(part.InlineData.Data); err != nil {
 			return fmt.Errorf("failed to write blob to GCS: %w", err)
 		}
 	} else {
 		writer.SetContentType("text/plain")
+		setUploadChunkSize(writer, len(part.Text))
 		if _, err := writer.Write([]byte(part.Text)); err != nil {
 			return fmt.Errorf("failed to write text to GCS: %w", err)
 		}
 	}
 	return nil
+}
+
+// setUploadChunkSize sets w's chunk size just above payloadLen when it is
+// below googleapi.DefaultUploadChunkSize, leaving storage.Writer's default
+// intact otherwise. payloadLen must be a non-negative byte length (from len);
+// the guard runs before adding 1 so it cannot overflow. Adding 1 keeps an
+// empty payload above 0 (so transient-error retries stay enabled) and keeps
+// exact 256 KiB multiples strictly below the SDK's rounded buffer size (so
+// uploads stay single-request multipart), matching
+// plugin/agentanalytics/gcs_offloader.go.
+func setUploadChunkSize(w gcsWriter, payloadLen int) {
+	if payloadLen < googleapi.DefaultUploadChunkSize {
+		w.SetChunkSize(payloadLen + 1)
+	}
 }
 
 // isPreconditionFailed reports whether err is a GCS precondition failure: HTTP

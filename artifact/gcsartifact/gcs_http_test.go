@@ -630,13 +630,13 @@ func (tr *loopbackOnlyTransport) RoundTrip(req *http.Request) (*http.Response, e
 	return tr.base.RoundTrip(req)
 }
 
-func newHTTPClientForFake(t *testing.T, f *fakeGCSServer) *http.Client {
+func newHTTPClientForFake(t testing.TB, srv *httptest.Server) *http.Client {
 	t.Helper()
-	u, err := url.Parse(f.srv.URL)
+	u, err := url.Parse(srv.URL)
 	if err != nil {
 		t.Fatalf("parsing fake server URL failed: %v", err)
 	}
-	base := f.srv.Client().Transport
+	base := srv.Client().Transport
 	if base == nil {
 		base = http.DefaultTransport
 	}
@@ -656,7 +656,7 @@ func newRealClientService(t *testing.T, f *fakeGCSServer, ctor func(context.Cont
 		bucket,
 		option.WithEndpoint(f.srv.URL+"/storage/v1/"),
 		option.WithoutAuthentication(),
-		option.WithHTTPClient(newHTTPClientForFake(t, f)),
+		option.WithHTTPClient(newHTTPClientForFake(t, f.srv)),
 	)
 	if err != nil {
 		t.Fatalf("constructor failed: %v", err)
@@ -669,6 +669,152 @@ func newRealClientService(t *testing.T, f *fakeGCSServer, ctor func(context.Cont
 	return svc
 }
 
+type uploadRecorder struct {
+	base http.RoundTripper
+
+	mu         sync.Mutex
+	requests   int
+	uploadType string
+	hasGetBody bool
+}
+
+func (rec *uploadRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec.mu.Lock()
+	rec.requests++
+	if rec.requests == 1 {
+		rec.uploadType = req.URL.Query().Get("uploadType")
+		rec.hasGetBody = req.GetBody != nil
+	}
+	rec.mu.Unlock()
+	return rec.base.RoundTrip(req)
+}
+
+// newUploadObject drains uploads because fakeGCSServer stores bodies (skewing
+// allocation measurements), returns 412 on rewrites and lacks resumable uploads.
+func newUploadObject(t testing.TB, rec *uploadRecorder) gcsObject {
+	t.Helper()
+	t.Setenv("STORAGE_EMULATOR_HOST", "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Errorf("draining upload failed: %v", err)
+			return
+		}
+		switch {
+		case r.URL.Query().Get("uploadType") == "resumable":
+			w.Header().Set("Location", "http://"+r.Host+"/upload-session")
+		case strings.HasSuffix(r.Header.Get("Content-Range"), "/*"):
+			w.Header().Set("X-Http-Status-Code-Override", "308")
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := io.WriteString(w, `{"bucket":"bucket","name":"obj","generation":"1"}`); err != nil {
+				t.Errorf("writing upload response failed: %v", err)
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	httpClient := newHTTPClientForFake(t, srv)
+	if rec != nil {
+		rec.base = httpClient.Transport
+		httpClient.Transport = rec
+	}
+	client, err := storage.NewClient(t.Context(), option.WithEndpoint(srv.URL+"/storage/v1/"),
+		option.WithoutAuthentication(), option.WithHTTPClient(httpClient))
+	if err != nil {
+		t.Fatalf("storage.NewClient() failed: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("client.Close() failed: %v", err)
+		}
+	})
+	return (&gcsClientWrapper{client: client}).bucket("bucket").object("obj")
+}
+
+func TestWriteArtifactChunkSizeHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		data     []byte
+		wantType string
+	}{
+		{"0 B", []byte{}, "multipart"},
+		{"256 KiB", make([]byte, 256*1024), "multipart"},
+		{"16 MiB", make([]byte, 16*1024*1024), "resumable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &uploadRecorder{}
+			obj := newUploadObject(t, rec)
+			part := genai.NewPartFromBytes(tc.data, "application/octet-stream")
+			if err := writeArtifact(t.Context(), obj.ifNotExist(), part, nil); err != nil {
+				t.Errorf("writeArtifact() failed: %v", err)
+			}
+			rec.mu.Lock()
+			defer rec.mu.Unlock()
+			if rec.uploadType != tc.wantType {
+				t.Errorf("initial uploadType = %q, want %q", rec.uploadType, tc.wantType)
+			}
+			if tc.wantType == "multipart" {
+				if rec.requests != 1 {
+					t.Errorf("requests = %d, want 1", rec.requests)
+				}
+				if !rec.hasGetBody {
+					t.Errorf("GetBody is nil, want replayable multipart body")
+				}
+			}
+		})
+	}
+
+	// Keep this test serial: testing.Benchmark measures process-wide allocations.
+	t.Run("1 KiB allocation ceiling", func(t *testing.T) {
+		obj := newUploadObject(t, nil)
+		part := genai.NewPartFromBytes(make([]byte, 1024), "application/octet-stream")
+		ctx := t.Context()
+		var runErr error
+		r := testing.Benchmark(func(b *testing.B) {
+			for b.Loop() {
+				if err := writeArtifact(ctx, obj.ifNotExist(), part, nil); err != nil {
+					runErr = err
+					b.FailNow()
+				}
+			}
+		})
+		if runErr != nil {
+			t.Fatalf("writeArtifact() failed: %v", runErr)
+		}
+		if r.N <= 0 {
+			t.Fatal("benchmark recorded no uploads")
+		}
+		// Allow room for HTTP overhead above the 256 KiB buffer, but not the 16 MiB default.
+		const budget = 4 << 20
+		if got := r.AllocedBytesPerOp(); got >= budget {
+			t.Errorf("allocated %d bytes per upload, want less than %d", got, budget)
+		}
+	})
+}
+
+func BenchmarkWriteArtifact(b *testing.B) {
+	obj := newUploadObject(b, nil)
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"1KiB", 1 << 10},
+		{"256KiB", 256 << 10},
+		{"1MiB", 1 << 20},
+		{"16MiB", 16 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			part := genai.NewPartFromBytes(make([]byte, tc.size), "application/octet-stream")
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := writeArtifact(ctx, obj.ifNotExist(), part, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestFakeGCSServerListAttrSelection(t *testing.T) {
 	t.Setenv("STORAGE_EMULATOR_HOST", "")
 	fake := newFakeGCSServer(t)
@@ -678,7 +824,7 @@ func TestFakeGCSServerListAttrSelection(t *testing.T) {
 		t.Context(),
 		option.WithEndpoint(fake.srv.URL+"/storage/v1/"),
 		option.WithoutAuthentication(),
-		option.WithHTTPClient(newHTTPClientForFake(t, fake)),
+		option.WithHTTPClient(newHTTPClientForFake(t, fake.srv)),
 	)
 	if err != nil {
 		t.Fatalf("storage.NewClient() failed: %v", err)
@@ -1090,7 +1236,7 @@ func TestRealStorageClientEndToEnd(t *testing.T) {
 
 		// Confirm direct unpinned XML reads redirect to each victim object,
 		// proving that without the generation pin Load would leak them.
-		httpClient := newHTTPClientForFake(t, fake)
+		httpClient := newHTTPClientForFake(t, fake.srv)
 		for _, tc := range []struct {
 			decoy string
 			want  string
@@ -1165,7 +1311,7 @@ func TestRealStorageClientEndToEnd(t *testing.T) {
 		// Verify the fake's XML endpoint collapses ".." to victim's secret when
 		// unpinned, rejects it with 404 when pinned to the decoy's generation,
 		// and that its JSON endpoint 404s unescaped "/".
-		httpClient := newHTTPClientForFake(t, fake)
+		httpClient := newHTTPClientForFake(t, fake.srv)
 		xmlResp, err := httpClient.Get(fake.srv.URL + "/dot-bucket/" + decoy)
 		if err != nil {
 			t.Fatalf("direct XML GET failed: %v", err)

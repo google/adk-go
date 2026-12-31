@@ -305,6 +305,43 @@ func TestGCSArtifactServiceConcurrentSave(t *testing.T) {
 	}
 }
 
+func TestWriteArtifactChunkSize(t *testing.T) {
+	buf := make([]byte, 16<<20)
+	inline := func(data []byte) *genai.Part {
+		return genai.NewPartFromBytes(data, "application/octet-stream")
+	}
+	both := inline([]byte("abc"))
+	both.Text = strings.Repeat("x", 100)
+
+	for _, tc := range []struct {
+		name string
+		part *genai.Part
+		want []int
+	}{
+		{"0 B empty", inline([]byte{}), []int{1}},
+		{"0 B nil", inline(nil), []int{1}},
+		{"5 B", inline(buf[:5]), []int{6}},
+		{"256 KiB - 1", inline(buf[:256*1024-1]), []int{262144}},
+		{"256 KiB", inline(buf[:256*1024]), []int{262145}},
+		{"256 KiB + 1", inline(buf[:256*1024+1]), []int{262146}},
+		{"16 MiB - 1", inline(buf[:16*1024*1024-1]), []int{16777216}},
+		{"16 MiB", inline(buf), nil},
+		{"ASCII text", genai.NewPartFromText("hello"), []int{6}},
+		{"UTF-8 text", genai.NewPartFromText("é"), []int{3}},
+		{"inline data takes precedence over text", both, []int{4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb := newFakeClient().bucket("bucket").(*fakeBucket)
+			if err := writeArtifact(t.Context(), fb.object("obj").ifNotExist(), tc.part, nil); err != nil {
+				t.Fatalf("writeArtifact() failed: %v", err)
+			}
+			if got := fb.chunkSizeCalls; !slices.Equal(got, tc.want) {
+				t.Errorf("SetChunkSize calls = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestSaveReturnsWriteErrorWithoutRetry checks that a non-precondition write
 // error is surfaced as-is and not retried.
 func TestSaveReturnsWriteErrorWithoutRetry(t *testing.T) {
@@ -349,6 +386,14 @@ func TestSaveExhaustsRetriesOnPersistentConflict(t *testing.T) {
 	for i, got := range fb.metadataCalls {
 		if diff := cmp.Diff(wantMetadata, got); diff != "" {
 			t.Errorf("SetMetadata call %d mismatch (-want +got):\n%s", i, diff)
+		}
+	}
+	if got := len(fb.chunkSizeCalls); got != maxSaveAttempts {
+		t.Fatalf("SetChunkSize calls = %d, want %d", got, maxSaveAttempts)
+	}
+	for i, got := range fb.chunkSizeCalls {
+		if want := len(req.Part.InlineData.Data) + 1; got != want {
+			t.Errorf("SetChunkSize call %d = %d, want %d", i, got, want)
 		}
 	}
 }
@@ -816,6 +861,8 @@ type fakeBucket struct {
 	closeCalls int
 	// metadataCalls records the metadata set on every write attempt.
 	metadataCalls []map[string]string
+	// chunkSizeCalls distinguishes an unset chunk size from an explicit zero.
+	chunkSizeCalls []int
 
 	// attrsErr, when set, is returned by every object's attrs() call in place
 	// of the default not-found/found behavior. Used to simulate the GCS
@@ -1134,6 +1181,17 @@ func (w *fakeWriter) SetMetadata(metadata map[string]string) {
 	if bkt := w.obj.bucket; bkt != nil {
 		bkt.mu.Lock()
 		bkt.metadataCalls = append(bkt.metadataCalls, maps.Clone(metadata))
+		bkt.mu.Unlock()
+	}
+}
+
+func (w *fakeWriter) SetChunkSize(size int) {
+	if w.started {
+		panic("SetChunkSize called after Write")
+	}
+	if bkt := w.obj.bucket; bkt != nil {
+		bkt.mu.Lock()
+		bkt.chunkSizeCalls = append(bkt.chunkSizeCalls, size)
 		bkt.mu.Unlock()
 	}
 }
