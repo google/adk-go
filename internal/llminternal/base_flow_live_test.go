@@ -2506,7 +2506,7 @@ func TestLiveConnLoopDialAndServeJoinsPumpsBeforeReturn(t *testing.T) {
 	r := &liveRun{
 		flow:       &Flow{Model: &fakeLiveModel{client: client}},
 		sess:       sess,
-		streams:    newToolStreams(sess.Send),
+		streams:    newToolStreams(sess.send),
 		audioCache: audioCache,
 	}
 

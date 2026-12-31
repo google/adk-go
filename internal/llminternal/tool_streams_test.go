@@ -139,7 +139,7 @@ func TestToolStreamsUnregisterByIdentity(t *testing.T) {
 func TestToolStreams(t *testing.T) {
 	t.Run("run forwards chunks, stops on send error, and skips pre-canceled context", func(t *testing.T) {
 		var sent []string
-		streams := newToolStreams(func(req agent.LiveRequest) error {
+		streams := newToolStreams(func(_ context.Context, req agent.LiveRequest) error {
 			sent = append(sent, req.Content.Parts[0].Text)
 			if len(sent) == 1 {
 				return nil
