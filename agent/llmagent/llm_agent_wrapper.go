@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -375,7 +376,7 @@ func isFinishTaskSuccessFR(ev *session.Event) bool {
 // extractTaskDelegationFCs returns task-delegation FCs in this event.
 // A task-delegation FC is one whose tool is a TaskAgentTool.
 func extractTaskDelegationFCs(ev *session.Event, toolsDict map[string]tool.Tool) []*genai.FunctionCall {
-	if ev == nil {
+	if ev == nil || len(toolsDict) == 0 {
 		return nil
 	}
 	var out []*genai.FunctionCall
@@ -401,7 +402,7 @@ func extractTaskDelegationFCs(ev *session.Event, toolsDict map[string]tool.Tool)
 // hide the coordinator's own FC from a prior turn. Author + tool-name
 // filtering is sufficient.
 func findUnresolvedTaskDelegations(sess session.Session, owner string, toolsDict map[string]tool.Tool) []*genai.FunctionCall {
-	if sess == nil {
+	if sess == nil || len(toolsDict) == 0 {
 		return nil
 	}
 	// pendingFCs preserves discovery order (the order the LLM emitted
@@ -472,6 +473,14 @@ func safeCanonicalToolsDict(a agent.Agent) map[string]tool.Tool {
 		return map[string]tool.Tool{}
 	}
 	tools := llminternal.Reveal(llmA).Tools
+	// Callers only check toolsDict for TaskAgentTool membership and skip work
+	// when it is empty, so avoid allocating the map for agents without one.
+	if !slices.ContainsFunc(tools, func(t tool.Tool) bool {
+		_, ok := t.(*workflowinternal.TaskAgentTool)
+		return ok
+	}) {
+		return nil
+	}
 	out := make(map[string]tool.Tool, len(tools))
 	for _, t := range tools {
 		if t == nil {
