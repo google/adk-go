@@ -223,6 +223,27 @@ func (r *RetriableRunner) runAgentWithRetry(ctx context.Context, runR *runner.Ru
 	return nil, runErr
 }
 
+// acquireRunSlot waits for one of the MaxConcurrentRuns slots in semaphore and
+// returns the function that gives it back. It stops waiting when ctx ends, so a
+// request whose client has gone away neither stays queued nor runs the agent.
+// A nil semaphore means no limit.
+func acquireRunSlot(ctx context.Context, semaphore chan struct{}) (release func(), err error) {
+	if semaphore == nil {
+		return func() {}, nil
+	}
+	select {
+	case semaphore <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	// select picks at random when a slot is free and ctx has already ended.
+	if err := ctx.Err(); err != nil {
+		<-semaphore
+		return nil, err
+	}
+	return func() { <-semaphore }, nil
+}
+
 func respondError(w http.ResponseWriter, code int, msg string) {
 	resp := models.TriggerResponse{Status: msg}
 	controllers.EncodeJSONResponse(resp, code, w)
