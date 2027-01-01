@@ -47,11 +47,12 @@
 //	Rejected    TopK, CandidateCount above one, any label in Labels other
 //	            than adk_agent_name, an empty non-nil Labels map,
 //	            SafetySettings, an unsupported ResponseMIMEType,
-//	            CachedContent, ResponseModalities, MediaResolution,
-//	            SpeechConfig, AudioTimestamp, ImageConfig,
+//	            CachedContent, CacheControl, ResponseModalities,
+//	            MediaResolution, SpeechConfig, AudioTimestamp, ImageConfig,
 //	            RoutingConfig, ModelSelectionConfig, ModelArmorConfig,
 //	            EnableEnhancedCivicAnswers, AudioTranscriptionConfig,
-//	            ContinuationToken, HTTPOptions apart from Timeout and Headers,
+//	            ContinuationToken, GenerationOutputConfig, Store,
+//	            HTTPOptions apart from Timeout and Headers,
 //	            and on Responses also a non-empty StopSequences, the
 //	            penalties and Seed
 //	Ignored     HTTPOptions.Headers; the adk_agent_name label, which the
