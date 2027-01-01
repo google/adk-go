@@ -43,21 +43,13 @@ func NewIdentityAwareProxy() Authenticator {
 
 // Authenticate implements [Authenticator].
 func (iap *identityAwareProxy) Authenticate(r *http.Request) (*Caller, error) {
-	email := r.Header.Get(UserEMailHeader)
-	userID := r.Header.Get(UserIDHeader)
-
-	if email == "" || userID == "" {
-		return nil, ErrUnauthenticated
+	email, err := parseIAPHeader(r, UserEMailHeader)
+	if err != nil {
+		return nil, err
 	}
-
-	// strip prefixes
-	email, found := strings.CutPrefix(email, "accounts.google.com:")
-	if !found {
-		return nil, fmt.Errorf("%w: email header is missing the expected prefix", ErrUnauthenticated)
-	}
-	userID, found = strings.CutPrefix(userID, "accounts.google.com:")
-	if !found {
-		return nil, fmt.Errorf("%w: user id header is missing the expected prefix", ErrUnauthenticated)
+	userID, err := parseIAPHeader(r, UserIDHeader)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Caller{
@@ -66,6 +58,27 @@ func (iap *identityAwareProxy) Authenticate(r *http.Request) (*Caller, error) {
 			"email": email,
 		},
 	}, nil
+}
+
+const iapAccountPrefix = "accounts.google.com:"
+
+func parseIAPHeader(r *http.Request, name string) (string, error) {
+	vals := r.Header.Values(name)
+	switch len(vals) {
+	case 0:
+		return "", fmt.Errorf("%w: %s header not found", ErrUnauthenticated, name)
+	case 1:
+	default:
+		return "", fmt.Errorf("%w: %s header found with multiple values", ErrUnauthenticated, name)
+	}
+	val, found := strings.CutPrefix(vals[0], iapAccountPrefix)
+	if !found {
+		return "", fmt.Errorf("%w: %s header is missing the expected prefix", ErrUnauthenticated, name)
+	}
+	if strings.TrimSpace(val) == "" {
+		return "", fmt.Errorf("%w: %s header has an empty value", ErrUnauthenticated, name)
+	}
+	return val, nil
 }
 
 var _ Authenticator = &identityAwareProxy{}
