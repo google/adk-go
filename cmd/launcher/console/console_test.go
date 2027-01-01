@@ -314,3 +314,45 @@ func TestConsolePipedPromptWithoutTrailingNewline(t *testing.T) {
 		})
 	}
 }
+
+func TestConsoleSkipsBlankLines(t *testing.T) {
+	m := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
+	a, err := llmagent.New(llmagent.Config{Name: "test", Model: m})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+
+	out := runConsole(t, config, "\n \t\r\nhi\n\n")
+
+	if got := len(m.Requests); got != 1 {
+		t.Errorf("model got %d requests, want 1", got)
+	}
+	// One prompt at the start and one after each of the four lines.
+	if got := strings.Count(out, "User -> "); got != 5 {
+		t.Errorf("got %d prompts, want 5. Output:\n%s", got, out)
+	}
+}
+
+func TestConsoleBlankLineAnswersInterrupt(t *testing.T) {
+	deleteFile, err := functiontool.New(functiontool.Config{Name: "delete_file", Description: "d", RequireConfirmation: true},
+		func(agent.Context, struct{}) (string, error) { return "deleted", nil })
+	if err != nil {
+		t.Fatalf("functiontool.New() error = %v", err)
+	}
+	m := &testutil.MockModel{Responses: []*genai.Content{
+		genai.NewContentFromFunctionCall("delete_file", map[string]any{}, genai.RoleModel),
+		genai.NewContentFromText("ok", genai.RoleModel),
+	}}
+	a, err := llmagent.New(llmagent.Config{Name: "test", Model: m, Tools: []tool.Tool{deleteFile}})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+
+	runConsole(t, config, "go\n\n")
+
+	if got := len(m.Requests); got != 2 {
+		t.Errorf("model got %d requests, want 2", got)
+	}
+}
