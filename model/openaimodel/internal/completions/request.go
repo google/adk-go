@@ -15,7 +15,6 @@
 package completions
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -27,6 +26,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal/converters"
+	"google.golang.org/adk/v2/internal/typeutil"
 	"google.golang.org/adk/v2/model"
 
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
@@ -391,7 +391,7 @@ func newToolMessage(tracker *shared.CallTracker, fr *genai.FunctionResponse) (*o
 	if err != nil {
 		return nil, err
 	}
-	payload, err := json.Marshal(fr.Response)
+	payload, err := typeutil.MarshalJSONNoHTMLEscape(fr.Response)
 	if err != nil {
 		return nil, fmt.Errorf("openai: marshal function response: %w", err)
 	}

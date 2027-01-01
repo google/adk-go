@@ -250,3 +250,34 @@ func TestBuildToolInputSchemaContent(t *testing.T) {
 		})
 	}
 }
+
+func TestSerializeFunctionResponseDataKeepsHTMLCharacters(t *testing.T) {
+	tests := []struct {
+		name string
+		data map[string]any
+		want string
+	}{
+		{
+			name: "several fields",
+			data: map[string]any{"html": "<b>hi</b>", "url": "https://example.com/?a=1&b=2"},
+			want: `{"html":"<b>hi</b>","url":"https://example.com/?a=1&b=2"}`,
+		},
+		{
+			name: "structured result",
+			data: map[string]any{"result": map[string]any{"html": "<b>hi</b>"}},
+			want: `{"html":"<b>hi</b>"}`,
+		},
+		{
+			name: "content item that is not text",
+			data: map[string]any{"content": []any{map[string]any{"url": "https://example.com/?a=1&b=2"}}},
+			want: `{"url":"https://example.com/?a=1&b=2"}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := serializeFunctionResponseData(tc.data); got != tc.want {
+				t.Errorf("serializeFunctionResponseData() = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}

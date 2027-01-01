@@ -274,6 +274,29 @@ func TestBuildParams_ToolCallAndResultPairing(t *testing.T) {
 	}
 }
 
+func TestBuildParams_ToolTrafficKeepsHTMLCharacters(t *testing.T) {
+	wire := requestWire(t, &model.LLMRequest{Contents: []*genai.Content{
+		{Role: "user", Parts: []*genai.Part{{Text: "fetch it"}}},
+		{Role: "model", Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
+			ID: "call_1", Name: "fetch", Args: map[string]any{"url": "https://example.com/?a=1&b=2"},
+		}}}},
+		{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+			ID: "call_1", Name: "fetch", Response: map[string]any{"html": "<b>hi</b>"},
+		}}}},
+	}})
+	msgs := wireMessages(t, wire)
+	if len(msgs) != 3 {
+		t.Fatalf("messages = %d, want 3", len(msgs))
+	}
+	call := msgs[1]["tool_calls"].([]any)[0].(map[string]any)
+	if got, want := call["function"].(map[string]any)["arguments"], `{"url":"https://example.com/?a=1&b=2"}`; got != want {
+		t.Errorf("arguments = %v, want %v", got, want)
+	}
+	if got, want := msgs[2]["content"], `{"html":"<b>hi</b>"}`; got != want {
+		t.Errorf("tool result = %v, want %v", got, want)
+	}
+}
+
 func TestBuildParams_ToolResultWithoutCallID(t *testing.T) {
 	wire := requestWire(t, &model.LLMRequest{Contents: []*genai.Content{
 		{Role: "model", Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "f"}}}},

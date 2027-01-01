@@ -15,10 +15,8 @@
 package llminternal
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -40,6 +38,7 @@ import (
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/internal/toolinternal"
+	"google.golang.org/adk/v2/internal/typeutil"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
@@ -795,25 +794,11 @@ func displayableToolResultText(result map[string]any) (string, bool) {
 			}
 		}
 	}
-	b, err := marshalJSONNoHTMLEscape(result)
+	b, err := typeutil.MarshalJSONNoHTMLEscape(result)
 	if err != nil {
 		return "", false
 	}
 	return string(b), true
-}
-
-// marshalJSONNoHTMLEscape is json.Marshal without HTML-escaping the output.
-// json.Marshal escapes '<', '>' and '&' (e.g. a URL's "&" becomes "&"),
-// which is meant for embedding JSON in HTML but only hurts readability of
-// text meant for a chat transcript.
-func marshalJSONNoHTMLEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
 // handleFunctionCalls calls the functions for a unary turn and returns the
