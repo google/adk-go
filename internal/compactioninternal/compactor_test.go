@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -549,5 +550,53 @@ func TestSnapshotCarriesAttachmentPayloads(t *testing.T) {
 
 	if diff := cmp.Diff(part, snap[0].LLMResponse.Content.Parts[0]); diff != "" {
 		t.Errorf("snapshot dropped attachment content (-want +got):\n%s", diff)
+	}
+}
+
+func TestStampAdvancesPastCompactionEnd(t *testing.T) {
+	t.Parallel()
+
+	end := time.Date(2026, time.December, 31, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name string
+		now  time.Time
+		want time.Time
+	}{
+		{
+			name: "clock equal to EndTimestamp",
+			now:  end,
+			want: end.Add(refResolution),
+		},
+		{
+			name: "clock before EndTimestamp",
+			now:  end.Add(-time.Millisecond),
+			want: end.Add(refResolution),
+		},
+		{
+			name: "clock after EndTimestamp",
+			now:  end.Add(time.Second),
+			want: end.Add(time.Second),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := platform.WithTimeProvider(t.Context(), func() time.Time { return tt.now })
+			ev := &session.Event{
+				Actions: session.EventActions{
+					Compaction: &session.EventCompaction{
+						StartTimestamp: end.Add(-time.Minute),
+						EndTimestamp:   end,
+					},
+				},
+			}
+			got := stamp(ctx, ev)
+			if !got.Timestamp.Equal(tt.want) {
+				t.Errorf("stamp() Timestamp = %v, want %v", got.Timestamp, tt.want)
+			}
+		})
 	}
 }
