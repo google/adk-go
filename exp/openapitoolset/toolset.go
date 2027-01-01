@@ -100,9 +100,9 @@ type Toolset struct {
 // CheckRedirect is not set, when the spec is not an OpenAPI 3.0, 3.1 or 3.2
 // document in JSON or YAML (a Swagger 2.0 document, or one without an
 // "openapi" version, included), uses a reference to another document, one
-// that points at nothing or one that does not name a whole component, has an
-// operation that cannot be parsed, or is larger than the limits in the
-// package documentation allow.
+// that points at nothing or one that ends in untyped data, has an operation
+// that cannot be parsed, or is larger than the limits in the package
+// documentation allow.
 //
 // Each method of each path becomes a tool named after the operation's
 // operationId in snake_case, or after its path and method when it has none,

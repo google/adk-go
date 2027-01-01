@@ -35,7 +35,7 @@ func refDiamondSpec(holder, base string) []byte {
 	return []byte(b.String())
 }
 
-func TestNewRejectsRefOutsideComponent(t *testing.T) {
+func TestNewRejectsRefIntoUntypedData(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		spec []byte
@@ -43,9 +43,6 @@ func TestNewRejectsRefOutsideComponent(t *testing.T) {
 		{name: "into an extension", spec: refDiamondSpec("x-d:", "#/x-d")},
 		{name: "into an example", spec: refDiamondSpec("    X:\n      type: object\n      example:", "#/components/schemas/X/example")},
 		{name: "into a default", spec: refDiamondSpec("    X:\n      type: object\n      default:", "#/components/schemas/X/default")},
-		{name: "into a component, JSON", spec: []byte(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {},
-  "components": {"schemas": {"Pet": {"type": "object", "properties": {"name": {"type": "string"}}},
-    "Name": {"$ref": "#/components/schemas/Pet/properties/name"}}}}`)},
 		// kin-openapi keeps components.pathItems as untyped extension data.
 		{name: "into pathItems", spec: refDiamondSpec("  pathItems:", "#/components/pathItems")},
 		// url.Parse decodes %2F before the fragment is split, so
@@ -70,7 +67,16 @@ func TestNewRejectsRefOutsideComponent(t *testing.T) {
 		{name: "YAML !!binary key", spec: yamlDiamondSpec("", func(to string) string {
 			return "!!binary " + base64.StdEncoding.EncodeToString([]byte("$ref")) + " : '" + to + "'"
 		})},
-		{name: "into paths", spec: []byte("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths:\n  /a:\n    get:\n      operationId: a\n      parameters: [{name: q, in: query, schema: {type: string}}]\n      responses: {\"200\": {description: ok}}\n  /b:\n    get:\n      operationId: b\n      parameters: [{$ref: '#/paths/~1a/get/parameters/0'}]\n      responses: {\"200\": {description: ok}}\n")},
+		// A $ref smuggled into a typed position through a YAML merge key is
+		// still followed, and still refused. Unchecked, depth 14 takes seconds.
+		{name: "merged by a YAML key", spec: mergedRefSpec(14)},
+		// A $ref inside a typed sequence of schemas, and inside a header's or
+		// an additionalProperties schema, is followed, so it is checked too.
+		{name: "inside a sequence of schemas, YAML", spec: []byte("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths: {}\ncomponents:\n  schemas:\n    S: {allOf: [{$ref: '#/x-d/l0'}]}\nx-d:\n  l0: {type: string}\n")},
+		{name: "inside a sequence of schemas, JSON", spec: []byte(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {},
+  "components": {"schemas": {"S": {"allOf": [{"$ref": "#/x-d/l0"}]}}}, "x-d": {"l0": {"type": "string"}}}`)},
+		{name: "inside a header component", spec: []byte("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths: {}\ncomponents:\n  headers:\n    H:\n      schema: {type: array, items: {$ref: '#/x-d/l0'}}\nx-d:\n  l0: {type: string}\n")},
+		{name: "inside additionalProperties", spec: []byte("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths: {}\ncomponents:\n  schemas:\n    S: {type: object, additionalProperties: {type: array, items: {$ref: '#/x-d/l0'}}}\nx-d:\n  l0: {type: string}\n")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := New(Config{Spec: tc.spec, HTTPClient: testClient})
@@ -78,6 +84,162 @@ func TestNewRejectsRefOutsideComponent(t *testing.T) {
 				t.Fatalf("New error = %v, want errRefTarget", err)
 			}
 		})
+	}
+}
+
+// mergedRefSpec returns a spec whose schema S takes its $ref from a mapping
+// merged in with a YAML merge key, the target of which is an untyped diamond
+// of the given depth under x-d.
+func mergedRefSpec(depth int) []byte {
+	var b strings.Builder
+	b.WriteString("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths: {}\nx-bad: &bad\n  $ref: '#/x-d/l0'\ncomponents:\n  schemas:\n    S:\n      <<: *bad\nx-d:\n")
+	for i := range depth {
+		fmt.Fprintf(&b, "  l%d: {type: object, properties: {a: {$ref: '#/x-d/l%d'}, b: {$ref: '#/x-d/l%d'}}}\n", i, i+1, i+1)
+	}
+	fmt.Fprintf(&b, "  l%d: {type: string}\n", depth)
+	return []byte(b.String())
+}
+
+// TestNewAcceptsRefIntoComponentParts checks that a local $ref may point at a
+// value inside a component, which kin-openapi has already decoded and shares,
+// and not only at a whole component.
+func TestNewAcceptsRefIntoComponentParts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec []byte
+	}{
+		{name: "a component's property, JSON", spec: []byte(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {},
+  "components": {"schemas": {"Pet": {"type": "object", "properties": {"name": {"type": "string"}}},
+    "Name": {"$ref": "#/components/schemas/Pet/properties/name"}}}}`)},
+		{name: "a component's property, YAML", spec: []byte("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths: {}\ncomponents:\n  schemas:\n    Pet: {type: object, properties: {name: {type: string}}}\n    Name: {$ref: '#/components/schemas/Pet/properties/name'}\n")},
+		{name: "a path's parameter", spec: []byte("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths:\n  /a:\n    get:\n      operationId: a\n      parameters: [{name: q, in: query, schema: {type: string}}]\n      responses: {\"200\": {description: ok}}\n  /b:\n    get:\n      operationId: b\n      parameters: [{$ref: '#/paths/~1a/get/parameters/0'}]\n      responses: {\"200\": {description: ok}}\n")},
+		{name: "a schema in a response", spec: []byte(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {},
+  "components": {"schemas": {"S": {"$ref": "#/components/responses/R/content/application~1json/schema/properties/r"}},
+    "responses": {"R": {"description": "ok", "content": {"application/json": {"schema": {"type": "object", "properties": {"r": {"type": "string"}}}}}}}}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := New(Config{Spec: tc.spec, HTTPClient: testClient}); err != nil {
+				t.Fatalf("New error = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// TestRefTargetType checks the model of which reference targets are typed data
+// the loader shares and which are untyped data it decodes anew: a whole
+// component and the values inside one are typed, and an extension, an example,
+// a default or any other untyped data is not.
+func TestRefTargetType(t *testing.T) {
+	for _, fragment := range []string{
+		"/components/schemas/Pet",
+		"/components/schemas/Pet/properties/name",
+		"/components/schemas/Pet/additionalProperties/properties/name",
+		"/components/schemas/Pet/allOf/0",
+		"/components/parameters/P",
+		"/components/parameters/P/schema",
+		"/components/responses/R/content/application~1json/schema",
+		"/components/callbacks/C/x-cb/post",
+		"/paths/~1a/get/parameters/0",
+		"/paths/~1a/get/responses/200",
+		"/components/schemas/a~1b",
+	} {
+		if refTargetType(fragment) == nil {
+			t.Errorf("refTargetType(%q) = untyped, want typed", fragment)
+		}
+	}
+	for _, fragment := range []string{
+		"",
+		"no-leading-slash",
+		"/components/x-policy/list",
+		"/components/pathItems/Thing",
+		"/x-d/l0",
+		"/components/schemas/Pet/example",
+		"/components/schemas/Pet/default",
+		"/components/schemas/Pet/enum/0",
+		"/components/examples/E/value",
+		"/components/links/L/parameters/x",
+	} {
+		if refTargetType(fragment) != nil {
+			t.Errorf("refTargetType(%q) = typed, want untyped", fragment)
+		}
+	}
+}
+
+// TestNewInlinesRefIntoComponentProperty checks that a $ref into a component's
+// property gives the model that property's schema, as a $ref to the whole
+// component does. It is the shape the issue reports, such as
+// #/components/schemas/Task/properties/due.
+func TestNewInlinesRefIntoComponentProperty(t *testing.T) {
+	spec := `{
+  "openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+  "paths": {"/x": {"post": {"operationId": "x",
+    "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {
+      "due": {"$ref": "#/components/schemas/Task/properties/due"}}}}}},
+    "responses": {"200": {"description": "ok"}}}}},
+  "components": {"schemas": {"Task": {"type": "object", "properties": {"due": {"type": "string", "format": "date"}}}}}}`
+	op := parse(t, spec)[0]
+	p := findParam(op.params, "due", "body")
+	if p == nil {
+		t.Fatal("due not found")
+	}
+	if p.schema["type"] != "string" || p.schema["format"] != "date" {
+		t.Errorf("due schema = %v, want the property's string schema", p.schema)
+	}
+}
+
+// TestNewIgnoresRefsInUntypedData checks that a $ref written inside untyped
+// data is not checked: kin-openapi never follows one, so its target may be
+// untyped data too. The exponential cost is reached only by a $ref that points
+// into untyped data, which is refused.
+func TestNewIgnoresRefsInUntypedData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec string
+	}{
+		{name: "JSON", spec: `{"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+  "paths": {"/x": {"get": {"operationId": "x",
+    "x-policy": {"policy": {"$ref": "#/components/x-policy/list"}},
+    "responses": {"200": {"description": "ok",
+      "content": {"application/json": {"example": {"doc": {"$ref": "#/components/x-policy/list"}}}}}}}}},
+  "components": {"x-policy": {"list": [{"$ref": "#/components/x-policy/list"}]}}}`},
+		{name: "YAML", spec: `openapi: 3.0.3
+info: {title: t, version: "1"}
+paths:
+  /x:
+    get:
+      operationId: x
+      x-policy:
+        policy: {$ref: '#/components/x-policy/list'}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              example:
+                doc: {$ref: '#/components/x-policy/list'}
+components:
+  x-policy:
+    list:
+      - {$ref: '#/components/x-policy/list'}
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := New(Config{Spec: []byte(tc.spec), HTTPClient: testClient}); err != nil {
+				t.Fatalf("New error = %v, want nil: the references are inside untyped data", err)
+			}
+		})
+	}
+}
+
+// TestNewRejectsRefIntoUntypedDataInsideComponent checks that a $ref that
+// starts at typed data but ends in untyped data is refused: the path begins at
+// a component's schema and ends at its example.
+func TestNewRejectsRefIntoUntypedDataInsideComponent(t *testing.T) {
+	spec := []byte(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {},
+  "components": {"schemas": {"S": {"$ref": "#/components/schemas/T/example/l0"},
+    "T": {"type": "object", "example": {"l0": {"properties": {"a": {"$ref": "#/components/schemas/T/example/l0"}}}}}}}}`)
+	if _, err := New(Config{Spec: spec, HTTPClient: testClient}); !errors.Is(err, errRefTarget) {
+		t.Fatalf("New error = %v, want errRefTarget", err)
 	}
 }
 

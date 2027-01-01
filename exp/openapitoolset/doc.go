@@ -71,13 +71,16 @@
 //     argument schemas of the whole spec, with their references inlined, may
 //     hold at most 100,000 nodes or 16 MiB of keywords together. Real specs
 //     use a small fraction of each. adk-python has none of these limits.
-//   - A local $ref must name a whole component, as
-//     #/components/schemas/Pet, and may not point inside one, into paths or
-//     into an extension. OpenAPI 3.1's components/pathItems does not count,
-//     since kin-openapi keeps it as untyped data. kin-openapi decodes the untyped data such a $ref can
-//     reach anew for each reference, which a small spec can make take minutes;
-//     adk-python follows any local JSON pointer. Real specs refer to whole
-//     components only.
+//   - A local $ref may point at typed data: a whole component, as
+//     #/components/schemas/Pet, or a value inside one, as
+//     #/components/schemas/Pet/properties/name or
+//     #/paths/~1pets/get/parameters/0. It may not end in untyped data, such as
+//     an extension, an example or a default, nor point at OpenAPI 3.1's
+//     components/pathItems, which kin-openapi keeps as untyped data: it
+//     decodes the untyped data such a $ref reaches anew for each reference,
+//     which a small spec can make take minutes. A $ref written inside untyped
+//     data is never followed, so it is not checked. adk-python follows any
+//     local JSON pointer, untyped targets included.
 //   - [RESTAPITool.Operation] leaves the operation's $ref references in place,
 //     where adk-python inlines them.
 //   - A cookie parameter whose value has a '"', ';', '\', control or
