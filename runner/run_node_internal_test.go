@@ -16,18 +16,21 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"slices"
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/workflow"
 )
 
 func TestHasFunctionResponseWithID(t *testing.T) {
@@ -178,8 +181,10 @@ func TestRunNode_ResumeScanGate(t *testing.T) {
 		},
 		{
 			// The answer to fc-1 selects inv-1 before the plugin strips it.
-			// The turn reaches the gate as plain text, but the invocation it
-			// reuses can hold a paused run and must still be reconstructed.
+			// The turn reaches the gate as plain text, yet the scan still runs
+			// because reusedInvocation is true. This case checks only the scan
+			// count; TestRunNode_ReusedInvocationPreservesInvalidResumeError
+			// checks that reconstruction errors are still surfaced.
 			name:  "reused_invocation",
 			skips: userTurn(text()),
 			scans: userTurn(responsePart("fc-1")),
@@ -194,6 +199,78 @@ func TestRunNode_ResumeScanGate(t *testing.T) {
 				t.Errorf("Events() calls = %d with resume scans and %d without, difference %d, want 2", scanned, skipped, got)
 			}
 		})
+	}
+}
+
+// TestRunNode_ReusedInvocationPreservesInvalidResumeError checks that when a
+// plugin strips a keyed function response in place after resolveInvocationID
+// already selected an existing invocation, runNode still reconstructs that
+// invocation and surfaces ErrInvalidResumeResponse for a stored invalid reply.
+func TestRunNode_ReusedInvocationPreservesInvalidResumeError(t *testing.T) {
+	ctx := t.Context()
+	svc := session.InMemoryService()
+	created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "session"})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	pause := session.NewEvent(ctx, "inv-1")
+	pause.Author = "assistant"
+	pause.LongRunningToolIDs = []string{"fc-1"}
+	pause.RequestedInput = &session.RequestInput{
+		InterruptID:    "fc-1",
+		ResponseSchema: &jsonschema.Schema{Type: "object"},
+	}
+	pause.Content = &genai.Content{Role: genai.RoleModel, Parts: callParts("fc-1")}
+	if err := svc.AppendEvent(ctx, created.Session, pause); err != nil {
+		t.Fatalf("AppendEvent(pause) error = %v", err)
+	}
+	badReply := session.NewEvent(ctx, "inv-1")
+	badReply.Author = "user"
+	badReply.Content = userTurn(responsePart("fc-1"))
+	if err := svc.AppendEvent(ctx, created.Session, badReply); err != nil {
+		t.Fatalf("AppendEvent(badReply) error = %v", err)
+	}
+
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "assistant",
+		Model: noopModel{},
+		BeforeAgentCallbacks: []agent.BeforeAgentCallback{func(agent.Context) (*genai.Content, error) {
+			t.Error("agent started despite invalid stored resume response")
+			return genai.NewContentFromText("done", genai.RoleModel), nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	p, err := plugin.New(plugin.Config{
+		Name: "strip",
+		OnUserMessageCallback: func(_ agent.InvocationContext, m *genai.Content) (*genai.Content, error) {
+			m.Parts[0] = &genai.Part{Text: "hello"}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("plugin.New() error = %v", err)
+	}
+	r, err := New(Config{
+		AppName:        "app",
+		Agent:          a,
+		SessionService: svc,
+		PluginConfig:   PluginConfig{Plugins: []*plugin.Plugin{p}},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	var gotErr error
+	for _, err := range r.Run(ctx, "user", "session", userTurn(responsePart("fc-1")), agent.RunConfig{}) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+	}
+	if !errors.Is(gotErr, workflow.ErrInvalidResumeResponse) {
+		t.Fatalf("Run() error = %v, want %v", gotErr, workflow.ErrInvalidResumeResponse)
 	}
 }
 
