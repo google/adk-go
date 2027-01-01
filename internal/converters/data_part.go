@@ -63,13 +63,34 @@ func DataPartsText(parts []*genai.Part) string {
 }
 
 // hasAnswer reports whether the JSON of a data part answers anything. An ADK Go
-// server sends a part that has nothing but a thought signature as data, and an
-// empty object to clear a streamed draft.
+// server sends a part that it has no other form for as data, such as a thought
+// without text or a tool that the model ran on its own side, and an empty
+// object to clear a streamed draft.
 func hasAnswer(data []byte) bool {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return json.Valid(data) // A list, a string, a number or a bool.
 	}
-	delete(fields, "thoughtSignature")
-	return len(fields) > 0
+	for name, value := range fields {
+		if !isInternalField(name, value) {
+			return true
+		}
+	}
+	return false
+}
+
+// isInternalField reports whether a field of a data part is one that carries no
+// answer in a [genai.Part]. A value that a part cannot have there belongs to the
+// answer of an agent that uses the same name.
+func isInternalField(name string, value json.RawMessage) bool {
+	switch name {
+	case "thought":
+		return string(value) == "true"
+	case "thoughtSignature":
+		return bytes.HasPrefix(value, []byte(`"`))
+	case "partMetadata", "toolCall", "toolResponse":
+		return bytes.HasPrefix(value, []byte("{"))
+	default:
+		return false
+	}
 }

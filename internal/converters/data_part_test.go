@@ -73,3 +73,36 @@ func TestDataPartsText(t *testing.T) {
 		})
 	}
 }
+
+func TestHasAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		data string
+		want bool
+	}{
+		// Nothing but fields of a part that carry no answer.
+		{data: `{}`},
+		{data: `{"thought":true}`},
+		{data: `{"thought": true, "thoughtSignature": "c2ln"}`},
+		{data: `{"thought":true,"thoughtSignature":"c2ln","partMetadata":{"k":"v"}}`},
+		{data: `{"toolCall":{"id":"1"}}`},
+		{data: `{"toolResponse":{"id":"1"}}`},
+		{data: `{"thought":true,"toolCall":{"id":"1"}}`},
+		// Another field next to them.
+		{data: `{"thought":true,"answer":1}`, want: true},
+		{data: `{"toolCall":{"id":"1"},"answer":1}`, want: true},
+		// The same names, but not the values a part has.
+		{data: `{"thought":false}`, want: true},
+		{data: `{"thought":"true"}`, want: true},
+		{data: `{"thoughtSignature":7}`, want: true},
+		{data: `{"thoughtSignature":null}`, want: true},
+		{data: `{"partMetadata":[]}`, want: true},
+		{data: `{"toolCall":"555-0100"}`, want: true},
+		{data: `{"toolResponse":true}`, want: true},
+	} {
+		t.Run(tc.data, func(t *testing.T) {
+			if got := hasAnswer([]byte(tc.data)); got != tc.want {
+				t.Errorf("hasAnswer(%s) = %v, want %v", tc.data, got, tc.want)
+			}
+		})
+	}
+}

@@ -450,6 +450,11 @@ func TestAgentTool_Run_RemoteAgentData(t *testing.T) {
 		{name: "data sent while it works", remote: remoteExecutor{progress: stock}},
 		{name: "text of an ADK agent", remote: adkExecutor(t, &genai.Part{Text: "In stock."}, &genai.Part{ThoughtSignature: []byte("sig")}), want: "In stock."},
 		{name: "no text of an ADK agent", remote: adkExecutor(t, &genai.Part{ThoughtSignature: []byte("sig")})},
+		{name: "a thought and a server-side tool of an ADK agent", remote: adkExecutor(t,
+			&genai.Part{Thought: true, ThoughtSignature: []byte("sig"), PartMetadata: map[string]any{"k": "v"}},
+			&genai.Part{ToolCall: &genai.ToolCall{ID: "1"}},
+			&genai.Part{ToolResponse: &genai.ToolResponse{ID: "1"}},
+		)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(tc.remote)))
