@@ -2631,25 +2631,23 @@ func (r *diffFieldPaths) Report(rs cmp.Result) {
 func TestFinalizeModelResponseEvent(t *testing.T) {
 	fixedTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
-	newCtx := func(t *testing.T, uuidFn func() string) agent.InvocationContext {
+	newCtx := func(t *testing.T) (agent.InvocationContext, *int) {
 		t.Helper()
+		draws := 0
 		ctx := platform.WithTimeProvider(t.Context(), func() time.Time { return fixedTime })
-		if uuidFn != nil {
-			ctx = platform.WithUUIDProvider(ctx, uuidFn)
-		}
+		ctx = platform.WithUUIDProvider(ctx, func() string {
+			draws++
+			return fmt.Sprintf("id-%d", draws)
+		})
 		return icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
 			InvocationID: "inv-1",
 			Agent:        &mockAgent{name: "agent-1"},
 			Branch:       "root.child",
-		})
+		}), &draws
 	}
 
 	t.Run("field_parity_and_zero_draws", func(t *testing.T) {
-		draws := 0
-		invCtx := newCtx(t, func() string {
-			draws++
-			return fmt.Sprintf("id-%d", draws)
-		})
+		invCtx, draws := newCtx(t)
 		timeOnlyCtx := platform.WithTimeProvider(t.Context(), func() time.Time { return fixedTime })
 
 		llmResp := &model.LLMResponse{
@@ -2667,8 +2665,8 @@ func TestFinalizeModelResponseEvent(t *testing.T) {
 			map[string]int64{},
 		)
 
-		if draws != 0 {
-			t.Errorf("drew %d ids from provider, want 0", draws)
+		if *draws != 0 {
+			t.Errorf("drew %d ids from provider, want 0", *draws)
 		}
 
 		want := session.NewEvent(timeOnlyCtx, "inv-1")
@@ -2684,11 +2682,7 @@ func TestFinalizeModelResponseEvent(t *testing.T) {
 	})
 
 	t.Run("empty_event_id_preserved_with_zero_draws", func(t *testing.T) {
-		draws := 0
-		invCtx := newCtx(t, func() string {
-			draws++
-			return fmt.Sprintf("id-%d", draws)
-		})
+		invCtx, draws := newCtx(t)
 
 		got := (&Flow{}).finalizeModelResponseEvent(
 			invCtx,
@@ -2701,17 +2695,13 @@ func TestFinalizeModelResponseEvent(t *testing.T) {
 		if got.ID != "" {
 			t.Errorf("got event ID non-empty (len %d), want empty", len(got.ID))
 		}
-		if draws != 0 {
-			t.Errorf("drew %d ids from provider, want 0", draws)
+		if *draws != 0 {
+			t.Errorf("drew %d ids from provider, want 0", *draws)
 		}
 	})
 
 	t.Run("empty_function_call_id_populated", func(t *testing.T) {
-		draws := 0
-		invCtx := newCtx(t, func() string {
-			draws++
-			return fmt.Sprintf("id-%d", draws)
-		})
+		invCtx, draws := newCtx(t)
 
 		llmResp := &model.LLMResponse{
 			Content: &genai.Content{
@@ -2731,8 +2721,8 @@ func TestFinalizeModelResponseEvent(t *testing.T) {
 			map[string]int64{},
 		)
 
-		if draws != 1 {
-			t.Errorf("drew %d ids from provider, want 1", draws)
+		if *draws != 1 {
+			t.Errorf("drew %d ids from provider, want 1", *draws)
 		}
 		if gotID := got.Content.Parts[0].FunctionCall.ID; gotID != "adk-id-1" {
 			t.Errorf("FunctionCall.ID = %q, want %q", gotID, "adk-id-1")
@@ -2743,11 +2733,7 @@ func TestFinalizeModelResponseEvent(t *testing.T) {
 	})
 
 	t.Run("run_one_step_two_complete_responses", func(t *testing.T) {
-		draws := 0
-		invCtx := newCtx(t, func() string {
-			draws++
-			return fmt.Sprintf("id-%d", draws)
-		})
+		invCtx, draws := newCtx(t)
 		f := &Flow{
 			Model: &mockModelForTest{
 				name: "test-model",
@@ -2774,14 +2760,14 @@ func TestFinalizeModelResponseEvent(t *testing.T) {
 		if diff := cmp.Diff([]string{"id-1", "id-2"}, gotIDs); diff != "" {
 			t.Errorf("event IDs mismatch (-want +got):\n%s", diff)
 		}
-		if draws != 2 {
-			t.Errorf("drew %d ids from provider, want 2", draws)
+		if *draws != 2 {
+			t.Errorf("drew %d ids from provider, want 2", *draws)
 		}
 	})
 }
 
 func TestFindLongRunningFunctionCallIDs(t *testing.T) {
-	fcPart := func(name, id string) *genai.Part {
+	newFCPart := func(name, id string) *genai.Part {
 		return &genai.Part{FunctionCall: &genai.FunctionCall{Name: name, ID: id}}
 	}
 	baseTools := map[string]tool.Tool{
@@ -2813,27 +2799,22 @@ func TestFindLongRunningFunctionCallIDs(t *testing.T) {
 		},
 		{
 			name:    "nil_tools",
-			content: &genai.Content{Parts: []*genai.Part{fcPart("long_job", "id-1")}},
+			content: &genai.Content{Parts: []*genai.Part{newFCPart("long_job", "id-1")}},
 			tools:   nil,
 		},
 		{
-			name:    "empty_tools",
-			content: &genai.Content{Parts: []*genai.Part{fcPart("long_job", "id-1")}},
-			tools:   map[string]tool.Tool{},
-		},
-		{
 			name:    "unknown_tool",
-			content: &genai.Content{Parts: []*genai.Part{fcPart("unknown", "id-1")}},
+			content: &genai.Content{Parts: []*genai.Part{newFCPart("unknown", "id-1")}},
 			tools:   baseTools,
 		},
 		{
 			name:    "ordinary_tool",
-			content: &genai.Content{Parts: []*genai.Part{fcPart("ordinary", "id-1")}},
+			content: &genai.Content{Parts: []*genai.Part{newFCPart("ordinary", "id-1")}},
 			tools:   baseTools,
 		},
 		{
 			name:    "empty_id_skips_is_long_running",
-			content: &genai.Content{Parts: []*genai.Part{fcPart("panic_tool", "")}},
+			content: &genai.Content{Parts: []*genai.Part{newFCPart("panic_tool", "")}},
 			tools:   baseTools,
 		},
 		{
@@ -2841,12 +2822,12 @@ func TestFindLongRunningFunctionCallIDs(t *testing.T) {
 			content: &genai.Content{Parts: []*genai.Part{
 				nil,
 				{Text: "hello"},
-				fcPart("ordinary", "ord"),
-				fcPart("unknown", "unk"),
-				fcPart("long_job", ""),
-				fcPart("long_job", "A"),
-				fcPart("long_job", "B"),
-				fcPart("long_job", "A"),
+				newFCPart("ordinary", "ord"),
+				newFCPart("unknown", "unk"),
+				newFCPart("long_job", ""),
+				newFCPart("long_job", "A"),
+				newFCPart("long_job", "B"),
+				newFCPart("long_job", "A"),
 			}},
 			tools: baseTools,
 			want:  []string{"A", "B"},

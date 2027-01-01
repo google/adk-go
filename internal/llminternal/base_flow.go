@@ -719,8 +719,9 @@ func (f *Flow) finalizeModelResponseEvent(ctx agent.InvocationContext, resp *res
 func findLongRunningFunctionCallIDs(c *genai.Content, tools map[string]tool.Tool) []string {
 	set := make(map[string]struct{})
 	// Range over FunctionCalls directly instead of utils.FunctionCalls to avoid
-	// materializing a slice. Keeping set declared outside the loop keeps it off
-	// the heap when empty.
+	// materializing a slice. Declaring set outside the loop keeps it
+	// stack-allocated both when empty and for small non-empty sets (up to 8
+	// entries), avoiding a heap allocation on typical long-running calls.
 	for fc := range (&model.LLMResponse{Content: c}).FunctionCalls() {
 		if tool, ok := tools[fc.Name]; ok && fc.ID != "" && tool.IsLongRunning() {
 			// If the tool exists and is long-running, add its ID to the set.
