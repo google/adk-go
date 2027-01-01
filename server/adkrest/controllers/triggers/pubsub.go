@@ -107,10 +107,12 @@ func (c *PubSubController) PubSubTriggerHandler(w http.ResponseWriter, r *http.R
 	}
 
 	// Semaphore limits concurrent agent calls based on the TriggerConfig.
-	if c.semaphore != nil {
-		c.semaphore <- struct{}{}
-		defer func() { <-c.semaphore }()
+	release, err := acquireRunSlot(r.Context(), c.semaphore)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to wait for a run slot: %v", err))
+		return
 	}
+	defer release()
 
 	if _, err := c.runner.RunAgent(r.Context(), appName, userID, agentMessage); err != nil {
 		respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to run agent: %v", err))
