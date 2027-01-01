@@ -240,6 +240,9 @@ func stamp(ctx context.Context, ev *session.Event) *session.Event {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = platform.Now(ctx)
 	}
+	if ev.Actions.Compaction != nil && !ev.Timestamp.After(ev.Actions.Compaction.EndTimestamp) {
+		ev.Timestamp = ev.Actions.Compaction.EndTimestamp.Add(refResolution)
+	}
 	return ev
 }
 
