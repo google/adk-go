@@ -18,9 +18,55 @@ import (
 	"context"
 	"testing"
 
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/session"
 )
+
+func TestPluginManager_HasOnEventCallback(t *testing.T) {
+	plain, err := plugin.New(plugin.Config{Name: "plain"})
+	if err != nil {
+		t.Fatalf("plugin.New(plain) error = %v", err)
+	}
+	withCB, err := plugin.New(plugin.Config{
+		Name: "on-event",
+		OnEventCallback: func(agent.InvocationContext, *session.Event) (*session.Event, error) {
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("plugin.New(on-event) error = %v", err)
+	}
+	empty, err := NewPluginManager(PluginConfig{})
+	if err != nil {
+		t.Fatalf("NewPluginManager() error = %v", err)
+	}
+	plainPM, err := NewPluginManager(PluginConfig{Plugins: []*plugin.Plugin{plain}})
+	if err != nil {
+		t.Fatalf("NewPluginManager(plain) error = %v", err)
+	}
+	withCBPM, err := NewPluginManager(PluginConfig{Plugins: []*plugin.Plugin{plain, withCB}})
+	if err != nil {
+		t.Fatalf("NewPluginManager(withCB) error = %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		pm   *PluginManager
+		want bool
+	}{
+		{"nil manager", nil, false},
+		{"empty manager", empty, false},
+		{"without callback", plainPM, false},
+		{"with callback", withCBPM, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.pm.HasOnEventCallback(); got != tc.want {
+				t.Errorf("HasOnEventCallback() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestPluginManager_HasPlugins(t *testing.T) {
 	p, err := plugin.New(plugin.Config{Name: "test-plugin"})

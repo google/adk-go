@@ -114,6 +114,7 @@ func TestSubScheduler_RehydrateCache_AncestorOutcomes(t *testing.T) {
 				ctx := newMockCtx(t)
 				ctx.sess = &eventsSession{events: events}
 				sub := newDynamicSubScheduler(agent.Promote(ctx), parent, noopEmit).(*dynamicSubScheduler)
+				sub.rehydrateCache()
 				if !reflect.DeepEqual(sub.resultByPath, tc.want) {
 					t.Fatal("cache did not respect outcome path ancestry")
 				}

@@ -96,6 +96,14 @@ func (n *ParallelWorker) Run(ctx agent.Context, input any) iter.Seq2[*session.Ev
 			return
 		}
 
+		if nItems > 1 && detachedRunsFrom(workerCtx) != nil {
+			// Items share workerCtx.Path(). Normal item events are suppressed
+			// by runWrappedOnce, but a returned item's detached RunNode child
+			// still forwards events via detachedRuns into the session, where a
+			// sibling item's lazy rehydrateCache could observe them.
+			workerCtx = withEagerRehydrate(workerCtx)
+		}
+
 		outputs := make([]any, nItems)
 		var wg sync.WaitGroup
 		wg.Add(nItems)

@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,8 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	internalcontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/session"
 )
@@ -537,6 +540,391 @@ func TestSubScheduler_RunNode_SpanStatusOnChildError(t *testing.T) {
 			}
 			if got.Status.Code != tc.wantStatus {
 				t.Errorf("span status = %v, want %v", got.Status.Code, tc.wantStatus)
+			}
+		})
+	}
+}
+
+type countingEvents struct {
+	sliceEvents
+	allCalls atomic.Int32
+	onFirst  func()
+}
+
+func (e *countingEvents) All() iter.Seq[*session.Event] {
+	if e.allCalls.Add(1) == 1 && e.onFirst != nil {
+		e.onFirst()
+	}
+	return e.sliceEvents.All()
+}
+
+func newReplayContext(t *testing.T, paths ...string) (agent.Context, *countingEvents) {
+	t.Helper()
+	ctx := newSeededMockCtx(t)
+	history := &countingEvents{}
+	for _, path := range paths {
+		history.sliceEvents = append(history.sliceEvents, &session.Event{
+			InvocationID: ctx.InvocationID(), NodeInfo: &session.NodeInfo{Path: path}, Output: "cached",
+		})
+	}
+	ctx.sess = &eventsSession{events: history}
+	return agent.NewContext(ctx), history
+}
+
+func (e *countingEvents) checkCalls(t *testing.T, want int32) {
+	t.Helper()
+	if got := e.allCalls.Load(); got != want {
+		t.Fatalf("All calls = %d, want %d", got, want)
+	}
+}
+
+func TestSubScheduler_RehydrateCache_LazyAndOnce(t *testing.T) {
+	const path = "parent/child@1"
+	ctx, history := newReplayContext(t, path)
+	sub := newDynamicSubScheduler(ctx, "parent", noopEmit).(*dynamicSubScheduler)
+	history.checkCalls(t, 0)
+	partial := session.NewEvent(ctx, ctx.InvocationID())
+	partial.Partial, partial.ErrorCode = true, "transient"
+	for _, ev := range []*session.Event{
+		nil, partial,
+		{NodeInfo: &session.NodeInfo{Path: "parent"}},
+		{NodeInfo: &session.NodeInfo{Path: "otherX/child@1"}},
+		{NodeInfo: &session.NodeInfo{Path: "parent2/child@1"}},
+	} {
+		sub.rehydrateBeforeEmit(ev)
+		history.checkCalls(t, 0)
+	}
+	for range 2 {
+		if result, hit := sub.awaitOrLead(path); !hit || result.out != "cached" {
+			t.Fatal("expected cached child result")
+		}
+		history.checkCalls(t, 1)
+	}
+}
+
+func TestSubScheduler_RehydrateCache_ConcurrentFirstCallers(t *testing.T) {
+	paths := []string{"parent/a@1", "parent/b@1"}
+	ctx, history := newReplayContext(t, paths...)
+	sub := newDynamicSubScheduler(ctx, "parent", noopEmit).(*dynamicSubScheduler)
+	history.checkCalls(t, 0)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	history.onFirst = func() {
+		close(entered)
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting to release history scan")
+		}
+	}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Go(func() {
+			if result, hit := sub.awaitOrLead(paths[i%2]); !hit || result.out != "cached" {
+				t.Error("concurrent caller missed cached result")
+			}
+		})
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("history scan did not start")
+	}
+	unblock()
+	wg.Wait()
+	history.checkCalls(t, 1)
+}
+
+func TestDynamicNode_RehydrateCache_PreChildEmitFreeze(t *testing.T) {
+	const parentPath = "root@1/p@1"
+	for _, tc := range []struct {
+		name    string
+		prepare func(*session.Event, string)
+	}{
+		{"error_code_nil_node_info", func(ev *session.Event, _ string) { ev.ErrorCode = "transient" }},
+		{"node_outcome_metadata", func(ev *session.Event, _ string) {
+			ev.CustomMetadata = map[string]any{workflowNodeOutcomeKey: workflowNodeFailureOutcome}
+		}},
+		{"failed_child_paths_metadata", func(ev *session.Event, path string) {
+			ev.CustomMetadata = map[string]any{workflowFailedChildPathsKey: []any{path}}
+		}},
+		{"explicit_child_path_output", func(ev *session.Event, path string) {
+			ev.NodeInfo = &session.NodeInfo{Path: path}
+			ev.Output = "emitted"
+		}},
+		{"ordinary_no_child", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, history := newReplayContext(t)
+			var charge atomic.Int32
+			child := NewFunctionNode("child", func(agent.Context, any) (string, error) {
+				charge.Add(1)
+				return "charged", nil
+			}, NodeConfig{})
+			var replay bool
+			parent := NewDynamicNode("p", func(ctx agent.Context, in any, emit func(*session.Event) error) (string, error) {
+				if ctx.Path() != parentPath {
+					return "", errors.New("unexpected parent path")
+				}
+				childPath := ctx.Path() + "/child@1"
+				if replay {
+					ev := session.NewEvent(ctx, ctx.InvocationID())
+					if tc.prepare == nil {
+						return "ordinary", emit(ev)
+					}
+					tc.prepare(ev, childPath)
+					if err := emit(ev); err != nil {
+						return "", err
+					}
+				}
+				return RunNode[string](ctx, child, in)
+			}, NodeConfig{})
+			wf, err := New("root", []Edge{{From: Start, To: parent}})
+			if err != nil {
+				t.Fatal("workflow construction failed")
+			}
+			run := func(want string) {
+				t.Helper()
+				completed := false
+				for ev, err := range wf.Run(ctx) {
+					if err != nil {
+						t.Fatal("workflow failed")
+					}
+					// Persist stamped events before the iterator resumes and unblocks emit,
+					// just as the runner does before the next RunNode call.
+					if !ev.Partial {
+						history.sliceEvents = append(history.sliceEvents, ev)
+					}
+					if ev.NodeInfo != nil && ev.NodeInfo.Path == parentPath && ev.Output == want {
+						completed = true
+					}
+				}
+				if !completed {
+					t.Fatal("missing expected parent result")
+				}
+			}
+			if tc.prepare != nil {
+				run("charged")
+				history.allCalls.Store(0)
+			}
+			replay = true
+			if tc.prepare == nil {
+				run("ordinary")
+				history.checkCalls(t, 0)
+				return
+			}
+			run("charged")
+			history.checkCalls(t, 1)
+			if got := charge.Load(); got != 1 {
+				t.Fatalf("charge calls = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestSubScheduler_RehydrateCache_NestedStaysEager(t *testing.T) {
+	t.Run("subscheduler_only", func(t *testing.T) {
+		ctx, history := newReplayContext(t)
+		outer := newDynamicSubScheduler(ctx, "outer", noopEmit)
+		ctx = ctx.WithDelta(&agent.CommonContextDelta{SubScheduler: &outer})
+		sub := newDynamicSubScheduler(ctx, "inner", noopEmit).(*dynamicSubScheduler)
+		history.checkCalls(t, 1)
+		sub.awaitOrLead("inner/child@1")
+		history.checkCalls(t, 1)
+	})
+	leaf := NewDynamicNode("leaf", func(agent.Context, any, func(*session.Event) error) (string, error) {
+		return "done", nil
+	}, NodeConfig{})
+	edges := []Edge{{From: Start, To: leaf}}
+	t.Run("direct_subworkflow_via_orchestrator_ctx", func(t *testing.T) {
+		ctx, history := newReplayContext(t)
+		inner, err := New("inner", edges)
+		if err != nil {
+			t.Fatal("inner workflow construction failed")
+		}
+		outer := NewDynamicNode("outer", func(ctx agent.Context, _ any, _ func(*session.Event) error) (any, error) {
+			for _, err := range inner.Run(ctx) {
+				if err != nil {
+					return nil, err
+				}
+			}
+			return nil, nil
+		}, NodeConfig{})
+		for _, err := range outer.Run(ctx, nil) {
+			if err != nil {
+				t.Fatal("outer node failed")
+			}
+		}
+		history.checkCalls(t, 1)
+	})
+	t.Run("run_node_workflow_node_stays_eager", func(t *testing.T) {
+		ctx, history := newReplayContext(t)
+		inner, err := NewWorkflowNode("inner", edges)
+		if err != nil {
+			t.Fatal("workflow node construction failed")
+		}
+		outer := NewDynamicNode("outer", func(ctx agent.Context, in any, _ func(*session.Event) error) (any, error) {
+			return RunNode[any](ctx, inner, in)
+		}, NodeConfig{})
+		for _, err := range outer.Run(ctx, nil) {
+			if err != nil {
+				t.Fatal("outer node failed")
+			}
+		}
+		history.checkCalls(t, 2)
+	})
+	t.Run("static_workflow_node_stays_lazy", func(t *testing.T) {
+		ctx, history := newReplayContext(t)
+		inner, err := NewWorkflowNode("inner", edges)
+		if err != nil {
+			t.Fatal("workflow node construction failed")
+		}
+		wf := mustNew(t, []Edge{{From: Start, To: inner}})
+		for _, err := range wf.Run(ctx) {
+			if err != nil {
+				t.Fatal("static workflow failed")
+			}
+		}
+		history.checkCalls(t, 0)
+	})
+	for _, tc := range []struct {
+		name       string
+		items      int
+		inWorkflow bool
+		want       int32
+	}{
+		{"parallel_worker_shared_path", 2, true, 2},
+		{"parallel_worker_single_item", 1, true, 0},
+		{"parallel_worker_standalone", 2, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, history := newReplayContext(t)
+			worker, err := NewParallelWorker("worker", leaf, 0, NodeConfig{})
+			if err != nil {
+				t.Fatal("worker construction failed")
+			}
+			input := make([]int, tc.items)
+			run := worker.Run(ctx, input)
+			if tc.inWorkflow {
+				wf := mustNew(t, []Edge{{From: Start, To: worker}})
+				run = wf.RunNode(ctx, input)
+			}
+			for _, err := range run {
+				if err != nil {
+					t.Fatal("worker failed")
+				}
+			}
+			history.checkCalls(t, tc.want)
+		})
+	}
+	t.Run("root_wrapper_stays_lazy", func(t *testing.T) {
+		ctx, history := newReplayContext(t)
+		wf, err := New("root", edges, WithRootWrapper())
+		if err != nil {
+			t.Fatal("root wrapper workflow construction failed")
+		}
+		for _, err := range wf.Run(ctx) {
+			if err != nil {
+				t.Fatal("root wrapper workflow failed")
+			}
+		}
+		history.checkCalls(t, 0)
+	})
+	for _, tc := range []struct {
+		name string
+		has  bool
+		want int32
+	}{
+		{"plugin_without_on_event_stays_lazy", false, 0},
+		{"plugin_with_on_event_is_eager", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, history := newReplayContext(t)
+			ctx = ctx.WithAgentContext(context.WithValue(ctx, plugincontext.PluginManagerCtxKey, stubOnEventChecker(tc.has)))
+			newDynamicSubScheduler(ctx, "parent", noopEmit)
+			history.checkCalls(t, tc.want)
+		})
+	}
+}
+
+type stubOnEventChecker bool
+
+func (s stubOnEventChecker) HasOnEventCallback() bool { return bool(s) }
+
+func TestDynamicNode_EndInvocationPropagates(t *testing.T) {
+	t.Run("run_node_skips_agent", func(t *testing.T) {
+		var agentCalls atomic.Int32
+		customAgent, err := agent.New(agent.Config{
+			Name: "custom",
+			Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					agentCalls.Add(1)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal("agent construction failed")
+		}
+		agentNode, err := NewAgentNode(customAgent, NodeConfig{})
+		if err != nil {
+			t.Fatal("agent node construction failed")
+		}
+		p := NewDynamicNode("p", func(ctx agent.Context, _ any, _ func(*session.Event) error) (any, error) {
+			ctx.EndInvocation()
+			return RunNode[any](ctx, agentNode, nil)
+		}, NodeConfig{})
+		wf := mustNew(t, []Edge{{From: Start, To: p}})
+		ictx := internalcontext.NewInvocationContext(t.Context(), internalcontext.InvocationContextParams{})
+		for _, err := range wf.Run(ictx) {
+			if err != nil {
+				t.Fatal("workflow failed")
+			}
+		}
+		if got := agentCalls.Load(); got != 0 {
+			t.Fatalf("agent calls = %d, want 0 after EndInvocation", got)
+		}
+	})
+	t.Run("direct_standalone_ends_caller", func(t *testing.T) {
+		ictx := internalcontext.NewInvocationContext(t.Context(), internalcontext.InvocationContextParams{})
+		node := NewDynamicNode("end", func(ctx agent.Context, _ any, _ func(*session.Event) error) (any, error) {
+			ctx.EndInvocation()
+			return nil, nil
+		}, NodeConfig{})
+		for _, err := range node.Run(agent.Promote(ictx), nil) {
+			if err != nil {
+				t.Fatal("dynamic node failed")
+			}
+		}
+		if !ictx.Ended() {
+			t.Fatal("underlying invocation did not end")
+		}
+	})
+}
+
+func BenchmarkDynamicNode_NoRunNode_LongSession(b *testing.B) {
+	node := NewDynamicNode("agent", func(agent.Context, any, func(*session.Event) error) (any, error) {
+		return nil, nil
+	}, NodeConfig{})
+	for _, n := range []int{1000, 10000} {
+		b.Run("events="+strconv.Itoa(n), func(b *testing.B) {
+			history := make(sliceEvents, n)
+			for i := range history {
+				history[i] = &session.Event{InvocationID: "prior-invocation"}
+			}
+			// Use context.Background so WithAgentCancel inside DynamicNode.Run
+			// does not accumulate child cancelers on b.Context across iterations.
+			ctx := agent.NewContext(&MockInvocationContext{
+				Context: context.Background(),
+				sess:    &eventsSession{events: history},
+			})
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, err := range node.Run(ctx, nil) {
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
 			}
 		})
 	}
