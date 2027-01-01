@@ -21,29 +21,160 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"regexp"
+	"reflect"
 	"slices"
 	"strings"
 
+	"github.com/getkin/kin-openapi/openapi3"
 	"go.yaml.in/yaml/v4"
 )
 
-// componentRef matches the decoded fragment of a $ref that names a whole
-// component, the only local target a spec may refer to; see limits.go. The
-// sections are those kin-openapi's Components holds as typed fields: it keeps
-// any other, OpenAPI 3.1's pathItems included, as untyped extension data.
-var componentRef = regexp.MustCompile(`^/components/(schemas|parameters|headers|requestBodies|responses|securitySchemes|examples|links|callbacks)/[^/]+$`)
+// The Go types of the document kin-openapi decodes a spec into. A $ref is
+// followed by walking the decoded document to its target, so the type at each
+// step says whether the target is typed data the loader shares or untyped data
+// it decodes anew for every reference; see limits.go.
+var (
+	documentType   = reflect.TypeFor[openapi3.T]()
+	pathsType      = reflect.TypeFor[openapi3.Paths]()
+	responsesType  = reflect.TypeFor[openapi3.Responses]()
+	callbackType   = reflect.TypeFor[openapi3.Callback]()
+	boolSchemaType = reflect.TypeFor[openapi3.BoolSchema]()
+	// The maplike collections and the $ref wrappers hold their values behind
+	// pointers to these.
+	pathItemPtrType    = reflect.TypeFor[*openapi3.PathItem]()
+	responseRefPtrType = reflect.TypeFor[*openapi3.ResponseRef]()
+	schemaRefPtrType   = reflect.TypeFor[*openapi3.SchemaRef]()
+)
+
+// typedChild returns the Go type kin-openapi decodes the value under key of a
+// value of type t into, or nil when that value is untyped data: an any, a
+// collection of them, an extension or any other key the struct does not
+// declare. It follows kin-openapi's own walk of a reference target
+// (openapi3's drillIntoField): declared yaml fields, the maplike collections,
+// the struct a type embeds, and the Value of a $ref wrapper.
+func typedChild(t reflect.Type, key string) reflect.Type {
+	if t == nil {
+		return nil
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		switch t {
+		// Paths, Responses and Callback keep their entries in an unexported
+		// map, which kin-openapi reads for any key.
+		case pathsType, callbackType:
+			return pathItemPtrType
+		case responsesType:
+			return responseRefPtrType
+		// A boolean schema is decoded into a SchemaRef.
+		case boolSchemaType:
+			return typedChild(schemaRefPtrType, key)
+		}
+		for f := range t.Fields() {
+			tag := f.Tag.Get("yaml")
+			if tag == "-" || !f.IsExported() {
+				continue
+			}
+			if name, _, _ := strings.Cut(tag, ","); name != "" && name == key {
+				return f.Type
+			}
+		}
+		// Header embeds Parameter and is decoded as one.
+		for f := range t.Fields() {
+			if f.Anonymous {
+				if ft := typedChild(f.Type, key); ft != nil {
+					return ft
+				}
+			}
+		}
+		// The $ref wrappers declare no fields of their own: kin-openapi digs
+		// into the Value of the value they point at.
+		if f, ok := t.FieldByName("Value"); ok && f.IsExported() {
+			return typedChild(f.Type, key)
+		}
+		return nil
+	case reflect.Map, reflect.Slice, reflect.Array:
+		if isUntyped(t.Elem()) {
+			return nil
+		}
+		return t.Elem()
+	}
+	return nil
+}
+
+// isUntyped reports whether values of type t are untyped data, which
+// kin-openapi decodes anew for every reference that lands on them: an any, or
+// a collection of them such as map[string]any or []any.
+func isUntyped(t reflect.Type) bool {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Interface:
+		return true
+	case reflect.Map, reflect.Slice, reflect.Array:
+		return isUntyped(t.Elem())
+	}
+	return false
+}
+
+// elemType returns the Go type of the elements of a slice or array of type t,
+// or nil when the elements are untyped data.
+func elemType(t reflect.Type) reflect.Type {
+	if t == nil {
+		return nil
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Slice && t.Kind() != reflect.Array {
+		return nil
+	}
+	if isUntyped(t.Elem()) {
+		return nil
+	}
+	return t.Elem()
+}
+
+// refTargetType returns the Go type kin-openapi decodes the target of a local
+// $ref into, or nil when the target is untyped data or the fragment is not a
+// JSON pointer. The fragment is walked as kin-openapi walks it: url.Parse has
+// already percent-decoded it, so "X%2Fexample" is two path segments and not
+// one name, and each segment has its ~1 and ~0 unescaped.
+func refTargetType(fragment string) reflect.Type {
+	if fragment == "" {
+		fragment = "/"
+	}
+	if !strings.HasPrefix(fragment, "/") {
+		return nil
+	}
+	t := documentType
+	for part := range strings.SplitSeq(fragment[1:], "/") {
+		part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+		if t = typedChild(t, part); t == nil {
+			return nil
+		}
+	}
+	if isUntyped(t) {
+		return nil
+	}
+	return t
+}
 
 // checkRef returns an error wrapping errRefTarget when ref is a local
-// reference that does not name a whole component. Other references are left
-// to the loader, which refuses those to another document. The fragment is
-// matched as kin-openapi reads it: url.Parse percent-decodes it before it is
-// split on "/", so "X%2Fexample" is two path segments, not one name.
+// reference whose target is untyped data. Other references are left to the
+// loader, which refuses those to another document and those that point at
+// nothing.
 func checkRef(ref string) error {
 	if !strings.HasPrefix(ref, "#") {
 		return nil
 	}
-	if u, err := url.Parse(ref); err != nil || !componentRef.MatchString(u.Fragment) {
+	if u, err := url.Parse(ref); err != nil || refTargetType(u.Fragment) == nil {
 		return fmt.Errorf("%w: %q", errRefTarget, ref)
 	}
 	return nil
@@ -54,6 +185,17 @@ func checkRef(ref string) error {
 // object keys to its Ref field without regard to case.
 func isRefKey(key string) bool {
 	return strings.EqualFold(key, "$ref")
+}
+
+// isMergeKey reports whether key is a YAML merge key rather than an ordinary
+// member. Only a plain << merges; quoted, it is a member named "<<", which the
+// JSON path keeps as an ordinary key. The test is kin-openapi's own, so that a
+// mapping this walk calls ordinary is one the decoder does too.
+func isMergeKey(key *yaml.Node) bool {
+	if key.Tag == "!!merge" {
+		return true
+	}
+	return key.Value == "<<" && key.Style == 0 && (key.Tag == "" || key.Tag == "!!str")
 }
 
 // checkShape checks data before kin-openapi decodes it, against what the
@@ -92,8 +234,7 @@ func checkShape(data []byte, lim *specLimits) error {
 }
 
 // shape is what checking a document found: whether it has a top-level
-// "openapi" key, and the error for its first $ref that does not name a whole
-// component.
+// "openapi" key, and the error for its first $ref that ends in untyped data.
 type shape struct {
 	hasVersion bool
 	refErr     error
@@ -107,9 +248,18 @@ func (sh *shape) ref(s string) {
 
 // checkJSON streams the tokens of data, which is valid JSON, without building
 // the document, and returns errSpecTooDeep for one nested deeper than
-// maxDepth.
+// maxDepth. The type of each object and array is tracked so that only the
+// $refs kin-openapi follows are checked: one written inside untyped data,
+// such as an extension or an example, is never resolved.
 func (sh *shape) checkJSON(data []byte) error {
-	type frame struct{ object, keyNext bool }
+	type frame struct {
+		object, keyNext bool
+		// typ is the Go type of this object or array, or nil when it is
+		// untyped data.
+		typ reflect.Type
+		// child is the Go type of the next value of an object.
+		child reflect.Type
+	}
 	var stack []frame
 	// valueDone notes that a value was read: in an object, a key comes next.
 	valueDone := func() {
@@ -143,14 +293,24 @@ func (sh *shape) checkJSON(data []byte) error {
 			if n == 1 && stack[0].object && tok == "openapi" {
 				sh.hasVersion = true
 			}
+			stack[n-1].child = typedChild(stack[n-1].typ, key)
 			stack[n-1].keyNext = false
 		case isDelim:
-			if stack = append(stack, frame{object: d == '{', keyNext: d == '{'}); len(stack) > maxDepth {
+			var typ reflect.Type
+			switch {
+			case n == 0:
+				typ = documentType
+			case stack[n-1].object:
+				typ = stack[n-1].child
+			default:
+				typ = elemType(stack[n-1].typ)
+			}
+			if stack = append(stack, frame{object: d == '{', keyNext: d == '{', typ: typ}); len(stack) > maxDepth {
 				return errSpecTooDeep
 			}
 			refNext = false
 		default:
-			if s, ok := tok.(string); ok && refNext {
+			if s, ok := tok.(string); ok && refNext && n > 0 && stack[n-1].typ != nil {
 				sh.ref(s)
 			}
 			refNext = false
@@ -173,7 +333,7 @@ func (sh *shape) checkYAML(root *yaml.Node) error {
 			}
 		}
 	}
-	return (&yamlShape{shape: sh, open: map[*yaml.Node]bool{}}).walk(root, 0)
+	return (&yamlShape{shape: sh, open: map[*yaml.Node]bool{}}).walk(root, 0, documentType)
 }
 
 // yamlShape walks a YAML node tree as the decoder would expand it, aliases
@@ -185,8 +345,10 @@ type yamlShape struct {
 	open map[*yaml.Node]bool
 }
 
-// walk checks the tree at n, depth levels deep.
-func (w *yamlShape) walk(n *yaml.Node, depth int) error {
+// walk checks the tree at n, depth levels deep, with typ the Go type the
+// decoder holds it in (nil for untyped data). A $ref is checked only at a
+// typed position: one inside untyped data is never resolved.
+func (w *yamlShape) walk(n *yaml.Node, depth int, typ reflect.Type) error {
 	switch n.Kind {
 	case yaml.AliasNode:
 		if n.Alias == nil || w.open[n.Alias] {
@@ -194,20 +356,84 @@ func (w *yamlShape) walk(n *yaml.Node, depth int) error {
 		}
 		w.open[n.Alias] = true
 		defer delete(w.open, n.Alias)
-		return w.walk(n.Alias, depth)
+		return w.walk(n.Alias, depth, typ)
+	case yaml.DocumentNode:
+		for _, child := range n.Content {
+			if err := w.walk(child, depth, typ); err != nil {
+				return err
+			}
+		}
+		return nil
 	case yaml.MappingNode, yaml.SequenceNode:
 		if depth++; depth > maxDepth {
 			return errSpecTooDeep
 		}
 	}
-	for i, child := range n.Content {
-		if n.Kind == yaml.MappingNode && i%2 == 1 && slices.ContainsFunc(texts(n.Content[i-1]), isRefKey) {
-			for _, s := range texts(child) {
+	if n.Kind == yaml.SequenceNode {
+		elem := elemType(typ)
+		for _, child := range n.Content {
+			if err := w.walk(child, depth, elem); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if n.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		key, val := n.Content[i], n.Content[i+1]
+		// A key is not a value of the mapping's type: an alias to a mapping
+		// only names the key, and kin-openapi never reads inside it.
+		if err := w.walk(key, depth, nil); err != nil {
+			return err
+		}
+		if isMergeKey(key) {
+			// The keys of a merged mapping are the keys of this mapping, so
+			// they take its type.
+			if err := w.walkMerge(val, depth, typ); err != nil {
+				return err
+			}
+			continue
+		}
+		keyTexts := texts(key)
+		if typ != nil && slices.ContainsFunc(keyTexts, isRefKey) {
+			for _, s := range texts(val) {
 				w.shape.ref(s)
 			}
 		}
-		if err := w.walk(child, depth); err != nil {
+		var child reflect.Type
+		for _, k := range keyTexts {
+			if child = typedChild(typ, k); child != nil {
+				break
+			}
+		}
+		if err := w.walk(val, depth, child); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// walkMerge walks the mapping, or sequence of mappings, that a merge key
+// merges into its parent, with the parent's type.
+func (w *yamlShape) walkMerge(n *yaml.Node, depth int, typ reflect.Type) error {
+	if n.Kind == yaml.AliasNode {
+		if n.Alias == nil || w.open[n.Alias] {
+			return nil
+		}
+		w.open[n.Alias] = true
+		defer delete(w.open, n.Alias)
+		return w.walkMerge(n.Alias, depth, typ)
+	}
+	switch n.Kind {
+	case yaml.MappingNode:
+		return w.walk(n, depth, typ)
+	case yaml.SequenceNode:
+		for _, child := range n.Content {
+			if err := w.walkMerge(child, depth, typ); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

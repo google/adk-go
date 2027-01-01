@@ -39,9 +39,13 @@ import (
 //   - kin-openapi decodes untyped data, such as an extension, an example or a
 //     default, into a schema anew for every $ref that points into it, so
 //     $refs into such data that each refer to the next twice cost 2^depth
-//     decodes: 14 levels in 1.3 KB take a second. A $ref must therefore name
-//     a whole component, which is never untyped data, and is checked before
-//     the spec is decoded; real specs refer to nothing else.
+//     decodes: 14 levels in 1.3 KB take a second. A $ref that is followed
+//     must therefore point at typed data, which the loader has already
+//     decoded and shares: a whole component, or a value inside one such as a
+//     schema's property or a path's parameter. A $ref that ends in untyped
+//     data is refused before the spec is decoded, while one written inside
+//     untyped data, which nothing follows, is not checked. Real specs refer
+//     to both whole components and values inside them.
 //   - kin-openapi's decoding is quadratic in nesting depth, so a 50 KB spec
 //     nested 1,000 levels deep takes seconds. The depth is checked before the
 //     spec is decoded, against [maxDepth].
@@ -80,9 +84,9 @@ var errSpecTooLarge = errors.New("spec too large")
 // errSpecTooDeep is the error for a spec that nests deeper than maxDepth.
 var errSpecTooDeep = fmt.Errorf("%w: it nests objects and arrays more than %d levels deep", errSpecTooLarge, maxDepth)
 
-// errRefTarget is wrapped by the error for a local $ref that does not name a
-// whole component.
-var errRefTarget = errors.New("a $ref must name a whole component, as #/components/<type>/<name>")
+// errRefTarget is wrapped by the error for a local $ref whose target is
+// untyped data.
+var errRefTarget = errors.New("a $ref must not point into untyped data")
 
 var (
 	errAliasesTooLarge = fmt.Errorf("%w: its YAML aliases expand to more than %d nodes or %d bytes",
