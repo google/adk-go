@@ -139,7 +139,7 @@ func (r *Runner) runNode(
 	}
 
 	// UserContent is read by Workflow.Run as the workflow's seed input.
-	ictx := r.newNodeInvocationContext(ctx, storedSession, agentToRun, msg, cfg)
+	ictx, reusedInvocation := r.newNodeInvocationContext(ctx, storedSession, agentToRun, msg, cfg)
 	invocationCtx = ictx
 
 	// Append the user message to history (also runs the on_user_message
@@ -169,17 +169,20 @@ func (r *Runner) runNode(
 	// Resume (HITL continuation) vs Run (fresh): a resume is a turn whose
 	// function response answers a node waiting on an open interrupt. The
 	// paused state comes from session history, not a persisted blob.
-	state, err := wf.ReconstructRunState(storedSession, ictx.InvocationID())
-	if err != nil {
-		yield(nil, fmt.Errorf("failed to reconstruct workflow run state: %w", err))
-		return
-	}
-
+	// Skip history scans unless this turn reused an invocation or carries a
+	// keyed function response.
 	var events iter.Seq2[*session.Event, error]
-	responses := buildResumeResponses(msg, state, storedSession)
-	if len(responses) > 0 {
-		events = wf.Resume(ictx, state, responses)
-	} else {
+	if reusedInvocation || hasFunctionResponseWithID(msg) {
+		state, err := wf.ReconstructRunState(storedSession, ictx.InvocationID())
+		if err != nil {
+			yield(nil, fmt.Errorf("failed to reconstruct workflow run state: %w", err))
+			return
+		}
+		if responses := buildResumeResponses(msg, state, storedSession); len(responses) > 0 {
+			events = wf.Resume(ictx, state, responses)
+		}
+	}
+	if events == nil {
 		events = wf.Run(ictx)
 	}
 
@@ -258,14 +261,15 @@ func rootWorkflowName(appName string, a agent.Agent) string {
 
 // newNodeInvocationContext builds the node path's InvocationContext,
 // mirroring the agent path's wiring (parent map for transfer/tool
-// resolution, resolved agent for the flow).
+// resolution, resolved agent for the flow). The returned boolean reports
+// whether an existing invocation ID was reused from msg.
 func (r *Runner) newNodeInvocationContext(
 	ctx context.Context,
 	storedSession session.Session,
 	agentToRun agent.Agent,
 	msg *genai.Content,
 	cfg agent.RunConfig,
-) agent.Context {
+) (agent.Context, bool) {
 	ctx = parentmap.ToContext(ctx, r.parents)
 	ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
 		StreamingMode: runconfig.StreamingMode(cfg.StreamingMode),
@@ -310,7 +314,20 @@ func (r *Runner) newNodeInvocationContext(
 		InvocationID: invocationID,
 	})
 	resCtx := agent.NewContext(ic)
-	return resCtx
+	return resCtx, invocationID != ""
+}
+
+// hasFunctionResponseWithID reports whether msg carries any FunctionResponse with a non-empty ID.
+func hasFunctionResponseWithID(msg *genai.Content) bool {
+	if msg == nil {
+		return false
+	}
+	for _, p := range msg.Parts {
+		if p != nil && p.FunctionResponse != nil && p.FunctionResponse.ID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // buildResumeResponses maps msg's function responses to interruptID ->
