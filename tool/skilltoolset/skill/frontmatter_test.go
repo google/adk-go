@@ -232,6 +232,48 @@ Body`,
 			wantInstruction: "# Markdown\nBody",
 		},
 		{
+			name: "metadata lists and mappings become JSON text",
+			input: `---
+name: skill
+description: skill
+metadata:
+  version: 1.19.0
+  tags: [a, b]
+  requires:
+    install: "make deps && make <tool>"
+    bins:
+      - agents-cli
+---
+Markdown Body`,
+			want: &Frontmatter{
+				Name:        "skill",
+				Description: "skill",
+				Metadata: map[string]string{
+					"version":  "1.19.0",
+					"tags":     `["a","b"]`,
+					"requires": `{"bins":["agents-cli"],"install":"make deps && make <tool>"}`,
+				},
+			},
+			wantInstruction: "Markdown Body",
+		},
+		{
+			name: "metadata scalars keep their text",
+			input: `---
+name: skill
+description: skill
+metadata: {version: 1.10, internal: true, released: 2026-01-02, owner: null, base: &a x, alias: *a}
+---
+Markdown Body`,
+			want: &Frontmatter{
+				Name:        "skill",
+				Description: "skill",
+				Metadata: map[string]string{
+					"version": "1.10", "internal": "true", "released": "2026-01-02", "owner": "", "base": "x", "alias": "x",
+				},
+			},
+			wantInstruction: "Markdown Body",
+		},
+		{
 			name: "keys outside the specification set with list and mapping values are ignored",
 			input: `---
 name: shared-skill
@@ -538,9 +580,19 @@ func TestParse_InvalidFormat(t *testing.T) {
 			input: "---\nname: INVALID_NAME\ndescription: test\n---\n# Markdown\nBody",
 		},
 		{
-			name:    "metadata value is a list",
-			input:   "---\nname: skill\ndescription: skill\nmetadata:\n  tags: [a, b]\n---\n# Markdown\nBody",
-			wantErr: "cannot unmarshal !!seq into string",
+			name:    "metadata is a list",
+			input:   "---\nname: skill\ndescription: skill\nmetadata: [a, b]\n---\n# Markdown\nBody",
+			wantErr: "cannot unmarshal !!seq into map",
+		},
+		{
+			name:    "metadata value with a key that is not a string",
+			input:   "---\nname: skill\ndescription: skill\nmetadata:\n  ports: {80: http}\n---\n# Markdown\nBody",
+			wantErr: "line 4: metadata value has no JSON form",
+		},
+		{
+			name:    "metadata value that contains itself",
+			input:   "---\nname: skill\ndescription: skill\nmetadata:\n  tags: &a [*a]\n---\n# Markdown\nBody",
+			wantErr: "anchor 'a' value contains itself",
 		},
 		{
 			name:    "description is a mapping",
@@ -665,6 +717,7 @@ func TestBuild(t *testing.T) {
 		Description: "A test skill.",
 		Metadata: map[string]string{
 			"author": "Cool Author",
+			"tags":   `["a","b"]`,
 		},
 		AllowedTools: []string{"tool1", "tool2"},
 	}
