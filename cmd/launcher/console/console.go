@@ -205,6 +205,12 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 				}
 				pendingResponses = nil
 			} else {
+				// A blank line is not a message, as in adk-python. An answer
+				// to an interrupt, handled above, may be blank.
+				if strings.TrimSpace(userInput) == "" {
+					input.prompt("User -> ")
+					continue
+				}
 				userMsg = genai.NewContentFromText(userInput, genai.RoleUser)
 			}
 
