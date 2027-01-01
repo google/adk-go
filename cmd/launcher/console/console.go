@@ -33,10 +33,12 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/cmd/launcher"
 	"google.golang.org/adk/v2/cmd/launcher/internal/telemetry"
 	"google.golang.org/adk/v2/cmd/launcher/universal"
 	"google.golang.org/adk/v2/internal/cli/util"
+	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
@@ -99,6 +101,16 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 	if sessionService == nil {
 		sessionService = session.InMemoryService()
 	}
+	// Default these too, as the web launcher does, so that a tool which needs
+	// one works the same under both.
+	artifactService := config.ArtifactService
+	if artifactService == nil {
+		artifactService = artifact.InMemoryService()
+	}
+	memoryService := config.MemoryService
+	if memoryService == nil {
+		memoryService = memory.InMemoryService()
+	}
 
 	resp, err := sessionService.Create(ctx, &session.CreateRequest{
 		AppName: appName,
@@ -116,10 +128,10 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 		AppName:         appName,
 		Agent:           rootAgent,
 		SessionService:  sessionService,
-		ArtifactService: config.ArtifactService,
+		ArtifactService: artifactService,
 		PluginConfig:    config.PluginConfig,
 		Compaction:      config.Compaction,
-		MemoryService:   config.MemoryService,
+		MemoryService:   memoryService,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create runner: %v", err)
