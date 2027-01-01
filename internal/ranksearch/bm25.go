@@ -86,22 +86,35 @@ func rankBM25(query string, docs [][]string) []scoredDoc {
 
 // tokenize lowercases s, splits on non-alphanumeric boundaries and camelCase
 // humps (so "list_books" and "getBook" both split into their words), and
-// applies a light plural stemmer so "books" and "book" collide.
+// applies a light plural stemmer so "books" and "book" collide. A combining
+// mark belongs to the word it follows. Text in a script without spaces between
+// words becomes the pairs of its neighboring characters, so that a query can
+// match a part of a longer phrase.
 func tokenize(s string) []string {
 	var tokens []string
 	var cur strings.Builder
 	flush := func() {
-		if cur.Len() > 0 {
-			tokens = append(tokens, stem(strings.ToLower(cur.String())))
-			cur.Reset()
+		run := []rune(cur.String())
+		cur.Reset()
+		if len(run) > 1 && isUnspaced(run[0]) {
+			for i := range len(run) - 1 {
+				tokens = append(tokens, string(run[i:i+2]))
+			}
+		} else if len(run) > 0 {
+			tokens = append(tokens, stem(strings.ToLower(string(run))))
 		}
 	}
 	var prev rune
 	for _, r := range s {
 		switch {
+		case unicode.Is(unicode.Variation_Selector, r):
+			continue // selects a glyph, such as the emoji form, and is no part of a word
+		case cur.Len() > 0 && unicode.In(r, unicode.Mn, unicode.Mc):
+			cur.WriteRune(r)
+			continue // a mark changes the letter before it, so that letter stays prev
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			if unicode.IsUpper(r) && unicode.IsLower(prev) {
-				flush() // camelCase boundary
+			if unicode.IsUpper(r) && unicode.IsLower(prev) || isUnspaced(r) != isUnspaced(prev) {
+				flush() // camelCase hump, or a change between spaced and unspaced text
 			}
 			cur.WriteRune(r)
 		default:
@@ -111,6 +124,15 @@ func tokenize(s string) []string {
 	}
 	flush()
 	return tokens
+}
+
+// isUnspaced reports whether r is a letter of a script that is written without
+// spaces between words.
+func isUnspaced(r rune) bool {
+	// The kana are two ranges, full and half width, because the long vowel mark
+	// belongs to no script.
+	return r >= 0x3040 && r <= 0x30ff || r >= 0xff66 && r <= 0xff9f ||
+		!unicode.IsDigit(r) && unicode.In(r, unicode.Han, unicode.Thai, unicode.Lao, unicode.Khmer, unicode.Myanmar)
 }
 
 // stem maps a word and its plural to the same token. It is intentionally

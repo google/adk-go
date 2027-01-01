@@ -94,6 +94,45 @@ func TestRank_MatchesOnDescriptionOnly(t *testing.T) {
 	}
 }
 
+// TestRank_MatchesPartOfUnspacedText verifies a word finds the tool that has it
+// inside a longer phrase, in the scripts written without spaces between words.
+// Each query means "weather", and "news" for Katakana.
+func TestRank_MatchesPartOfUnspacedText(t *testing.T) {
+	for _, tc := range []struct{ script, query, desc string }{
+		{"Chinese", "天气", "查询指定城市的天气预报"},
+		{"Hiragana", "てんき", "きょうのてんきをしらべる"},
+		{"Katakana", "ニュース", "最新ニュースを読む"},
+		{"Thai", "อากาศ", "แสดงสภาพอากาศของเมือง"},
+		{"Lao", "ອາກາດ", "ເບິ່ງອາກາດມື້ນີ້"},
+		{"Khmer", "អាកាសធាតុ", "មើលអាកាសធាតុថ្ងៃនេះ"},
+		{"Burmese", "ရာသီဥတု", "ယနေ့ရာသီဥတုကိုပြပါ"},
+	} {
+		t.Run(tc.script, func(t *testing.T) {
+			items := makeItems([2]string{"send_message", "Send a message to a contact"}, [2]string{"look_up", tc.desc})
+			got, note := Rank(items, tc.query, nil, testCfg())
+			if want := []string{"look_up"}; !slices.Equal(names(got), want) {
+				t.Errorf("Rank(%q) = %v (note %q), want %v", tc.query, names(got), note, want)
+			}
+		})
+	}
+}
+
+// TestRank_CombiningMarksDoNotSplitWords verifies a Hindi word matches as a
+// whole. Cut at its vowel signs, मौसम (weather) shares single letters with
+// nearly every Hindi description.
+func TestRank_CombiningMarksDoNotSplitWords(t *testing.T) {
+	items := makeItems(
+		[2]string{"get_forecast", "किसी शहर के मौसम का पूर्वानुमान दिखाता है"}, // shows the weather forecast of a city
+		[2]string{"set_alarm", "तय समय पर अलार्म लगाता है"},                    // sets an alarm for a fixed time
+		[2]string{"add_event", "कैलेंडर में नया कार्यक्रम जोड़ता है"},          // adds a new event to the calendar
+	)
+
+	got, _ := Rank(items, "मौसम", nil, testCfg())
+	if want := []string{"get_forecast"}; !slices.Equal(names(got), want) {
+		t.Errorf("Rank() = %v, want %v", names(got), want)
+	}
+}
+
 // TestRank_KeywordMatch verifies a keyword matches items whose names or
 // descriptions contain it.
 func TestRank_KeywordMatch(t *testing.T) {
