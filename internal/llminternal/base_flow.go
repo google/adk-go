@@ -697,8 +697,8 @@ func (f *Flow) finalizeModelResponseEvent(ctx agent.InvocationContext, resp *res
 	// Generate function call ids. (see functions.populate_client_function_call_id in python SDK)
 	utils.PopulateClientFunctionCallID(ctx, resp.Content)
 
-	ev := session.NewEvent(ctx, ctx.InvocationID())
-	ev.ID = resp.eventID // TODO change NewEvent to accept event id
+	// session.NewEvent would draw a UUID and make two maps that are all replaced below.
+	ev := &session.Event{ID: resp.eventID, InvocationID: ctx.InvocationID(), Timestamp: platform.Now(ctx)}
 	ev.Author = ctx.Agent().Name()
 	ev.Branch = ctx.Branch()
 	ev.LLMResponse = *resp.LLMResponse
@@ -718,8 +718,11 @@ func (f *Flow) finalizeModelResponseEvent(ctx agent.InvocationContext, resp *res
 // returns the callIDs of the long running functions
 func findLongRunningFunctionCallIDs(c *genai.Content, tools map[string]tool.Tool) []string {
 	set := make(map[string]struct{})
-	// Iterate over function calls.
-	for _, fc := range utils.FunctionCalls(c) {
+	// Range over FunctionCalls directly instead of utils.FunctionCalls to avoid
+	// materializing a slice. Declaring set outside the loop keeps it
+	// stack-allocated both when empty and for small non-empty sets (up to 8
+	// entries), avoiding a heap allocation on typical long-running calls.
+	for fc := range (&model.LLMResponse{Content: c}).FunctionCalls() {
 		if tool, ok := tools[fc.Name]; ok && fc.ID != "" && tool.IsLongRunning() {
 			// If the tool exists and is long-running, add its ID to the set.
 			set[fc.ID] = struct{}{}
