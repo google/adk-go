@@ -89,6 +89,45 @@ func TestTokenize_NoEmptyTokens(t *testing.T) {
 	}
 }
 
+// TestTokenize_KeepsCombiningMarks verifies a word keeps its vowel signs and
+// accents, and that a mark without a letter before it is no token: U+FE0F
+// follows many emoji, so as a token it would make any two of them match.
+func TestTokenize_KeepsCombiningMarks(t *testing.T) {
+	for in, want := range map[string][]string{
+		"मौसम की जानकारी": {"मौसम", "की", "जानकारी"}, // Hindi, weather information
+		"cafe\u0301 menu":       {"cafe\u0301", "menu"},
+		"cafe\u0301Menu":        {"cafe\u0301", "menu"}, // the hump after a mark still splits
+		"\u0301menu":            {"menu"},
+		"sunny \u2600\ufe0f":    {"sunny"},
+		"step 1\ufe0f\u20e3 go": {"step", "1", "go"}, // the keycap emoji for 1
+	} {
+		if got := tokenize(in); !slices.Equal(got, want) {
+			t.Errorf("tokenize(%+q) = %+q, want %+q", in, got, want)
+		}
+	}
+}
+
+// TestTokenize_PairsUnspacedText verifies text without spaces between words
+// becomes pairs of neighboring characters, while a word of another script, or a
+// number, next to it stays whole.
+func TestTokenize_PairsUnspacedText(t *testing.T) {
+	for in, want := range map[string][]string{
+		"天气预报":          {"天气", "气预", "预报"}, // Chinese, weather forecast
+		"サーバー":          {"サー", "ーバ", "バー"}, // Japanese, server
+		"猫":             {"猫"},
+		"导出PDF文件":       {"导出", "pdf", "文件"},      // Chinese, export a PDF file
+		"第3章":           {"第", "3", "章"},          // Chinese, chapter 3
+		"葛\U000e0100城市": {"葛城", "城市"},             // a variation selector does not split
+		"漢\u0301字":      {"漢\u0301", "\u0301字"},   // nor does a mark
+		"ﾆｭｰｽを":         {"ﾆｭ", "ｭｰ", "ｰｽ", "ｽを"}, // Japanese in half width, news
+		"ปี๒๕๖๙":        {"ปี", "๒๕๖๙"},           // Thai, a year in Thai digits
+	} {
+		if got := tokenize(in); !slices.Equal(got, want) {
+			t.Errorf("tokenize(%+q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // TestStem_PluralCollapses verifies singular and plural forms tokenize equally so
 // "book" matches "books", including sibilant "-es" plurals, "-ases" plurals of
 // words in "-as" and "-ase", and "-as" plurals of words in "-a".
