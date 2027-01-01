@@ -25,6 +25,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	internalcontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/converters"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/session"
 )
@@ -277,9 +278,10 @@ func isOwnAgentEvent(ev *session.Event, nodeAgentName string) bool {
 	return ev.Author == "" || ev.Author == nodeAgentName
 }
 
-// messageText concatenates the non-thought model text of an event. ok
-// is false when the event carries no model content, distinguishing it
-// from a model message with empty text.
+// messageText concatenates the non-thought model text of an event. If there
+// is none, it returns the JSON of the structured data that a remote agent can
+// answer with instead. ok is false when the event carries no model content,
+// distinguishing it from a model message with empty text.
 func messageText(event *session.Event) (text string, ok bool) {
 	if event == nil {
 		return "", false
@@ -294,6 +296,9 @@ func messageText(event *session.Event) (text string, ok bool) {
 			continue
 		}
 		b = append(b, p.Text...)
+	}
+	if len(b) == 0 {
+		return converters.DataPartsText(content.Parts), true
 	}
 	return string(b), true
 }

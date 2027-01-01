@@ -27,6 +27,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/converters"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -450,6 +451,53 @@ func TestAgentNode_SynthesizesOutputFromModelText(t *testing.T) {
 	}
 	if gotPartial.NodeInfo != nil && gotPartial.NodeInfo.MessageAsOutput {
 		t.Errorf("partial event MessageAsOutput = true, want false/unset")
+	}
+}
+
+// A remote agent can answer with an A2A data part instead of text.
+func TestAgentNode_OutputFromRemoteAgentData(t *testing.T) {
+	remote, err := agent.New(agent.Config{
+		Name: "warehouse",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				ev := session.NewEvent(ctx, ctx.InvocationID())
+				ev.LLMResponse.Content = &genai.Content{Role: "model", Parts: []*genai.Part{
+					{InlineData: converters.DataPartBlob([]byte(`{"draft":true}`)), Thought: true},
+					{InlineData: converters.DataPartBlob([]byte(`{"available":7}`))},
+					{InlineData: &genai.Blob{MIMEType: "text/plain", Data: []byte("a file")}},
+				}}
+				yield(ev, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	type stock struct {
+		Available int `json:"available"`
+	}
+	node, err := NewAgentNodeTyped[string, stock](remote, NodeConfig{})
+	if err != nil {
+		t.Fatalf("NewAgentNodeTyped() error = %v", err)
+	}
+	mockCtx := newMockCtx(t)
+	mockCtx.sess = &mockSession{id: "test-session-id"}
+	var outputs []any
+	for ev, err := range node.Run(agent.NewContext(mockCtx), "blue mugs") {
+		if err != nil {
+			t.Fatalf("node.Run() error = %v", err)
+		}
+		outputs = append(outputs, ev.Output)
+	}
+	if diff := cmp.Diff([]any{`{"available":7}`}, outputs); diff != "" {
+		t.Fatalf("node.Run() outputs mismatch (-want +got):\n%s", diff)
+	}
+	typed, err := node.ValidateOutput(outputs[0])
+	if err != nil {
+		t.Fatalf("node.ValidateOutput() error = %v", err)
+	}
+	if diff := cmp.Diff(map[string]any{"available": 7.0}, typed); diff != "" {
+		t.Errorf("node.ValidateOutput() mismatch (-want +got):\n%s", diff)
 	}
 }
 
