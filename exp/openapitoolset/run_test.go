@@ -530,10 +530,14 @@ func TestRunTransportErrorRedactsNestedURLs(t *testing.T) {
 					t.Errorf("error for the model contains %q", leaked)
 				}
 			}
-			for _, want := range []string{"fetch token", `"http://127.0.0.1:1"`, "connection refused"} {
+			for _, want := range []string{"fetch token", `"http://127.0.0.1:1"`} {
 				if !strings.Contains(e, want) {
 					t.Errorf("error for the model lacks %q", want)
 				}
+			}
+			// Unix reports "connection refused"; Windows Winsock reports "actively refused it".
+			if !strings.Contains(e, "connection refused") && !strings.Contains(e, "actively refused it") {
+				t.Errorf("error for the model lacks connection-refused detail: %q", e)
 			}
 		})
 	}
