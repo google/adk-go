@@ -250,3 +250,103 @@ func TestBuildToolInputSchemaContent(t *testing.T) {
 		})
 	}
 }
+
+func TestToolUseIDSanitizerPairing(t *testing.T) {
+	type step struct {
+		call bool
+		id   string
+		name string
+		want string
+	}
+	call := func(id, name, want string) step { return step{call: true, id: id, name: name, want: want} }
+	result := func(id, name, want string) step { return step{id: id, name: name, want: want} }
+
+	tests := []struct {
+		name  string
+		steps []step
+	}{
+		{
+			name: "result without an ID answers a call with an invalid ID",
+			steps: []step{
+				call("functions.search:0", "search", "toolu_fallback_0"),
+				result("", "search", "toolu_fallback_0"),
+			},
+		},
+		{
+			name: "results without an ID answer calls in order",
+			steps: []step{
+				call("bad:1", "search", "toolu_fallback_0"),
+				call("bad:2", "search", "toolu_fallback_1"),
+				result("", "search", "toolu_fallback_0"),
+				result("", "search", "toolu_fallback_1"),
+			},
+		},
+		{
+			name: "tool name wins over call order",
+			steps: []step{
+				call("bad:1", "search", "toolu_fallback_0"),
+				call("bad:2", "fetch", "toolu_fallback_1"),
+				result("", "fetch", "toolu_fallback_1"),
+				result("", "search", "toolu_fallback_0"),
+			},
+		},
+		{
+			name: "unknown tool name takes the oldest call",
+			steps: []step{
+				call("", "search", "toolu_fallback_0"),
+				call("", "fetch", "toolu_fallback_1"),
+				result("", "", "toolu_fallback_0"),
+				result("", "other", "toolu_fallback_1"),
+			},
+		},
+		{
+			name: "call answered by its own ID is not answered again",
+			steps: []step{
+				call("bad:1", "search", "toolu_fallback_0"),
+				call("bad:2", "search", "toolu_fallback_1"),
+				result("bad:1", "search", "toolu_fallback_0"),
+				result("", "search", "toolu_fallback_1"),
+			},
+		},
+		{
+			name: "call without an ID is preferred",
+			steps: []step{
+				call("bad:1", "search", "toolu_fallback_0"),
+				call("", "search", "toolu_fallback_1"),
+				result("", "search", "toolu_fallback_1"),
+				result("bad:1", "search", "toolu_fallback_0"),
+			},
+		},
+		{
+			name: "result with an unknown ID is not a call to answer",
+			steps: []step{
+				result("bad:9", "search", "toolu_fallback_0"),
+				call("bad:1", "search", "toolu_fallback_1"),
+				result("", "search", "toolu_fallback_1"),
+			},
+		},
+		{
+			name: "result with nothing to answer gets its own ID",
+			steps: []step{
+				result("", "search", "toolu_fallback_0"),
+			},
+		},
+		{
+			name: "valid IDs are kept",
+			steps: []step{
+				call("toolu_1", "search", "toolu_1"),
+				result("toolu_1", "search", "toolu_1"),
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newToolUseIDSanitizer()
+			for i, st := range tc.steps {
+				if got := s.sanitize(st.id, st.name, st.call); got != st.want {
+					t.Errorf("step %d: sanitize(%q, %q, %t) = %q, want %q", i, st.id, st.name, st.call, got, st.want)
+				}
+			}
+		})
+	}
+}

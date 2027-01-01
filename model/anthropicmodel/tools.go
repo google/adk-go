@@ -34,68 +34,73 @@ var validToolUseIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 // fallback IDs (`toolu_fallback_<n>`), pairing FunctionCall and FunctionResponse
 // parts across a conversation in the same order as adk-python.
 type toolUseIDSanitizer struct {
-	mapping             map[string]string
-	unpairedCallsByName map[string][]string
-	unpairedCallsList   []string
-	nextFallback        int
+	mapping      map[string]string
+	unpaired     []unpairedCall
+	nextFallback int
+}
+
+// unpairedCall is a call sent under a fallback ID that has no response yet.
+type unpairedCall struct {
+	fallbackID string
+	toolName   string
+	// hasOwnID is set when the call had an ID, only not one Claude accepts.
+	hasOwnID bool
 }
 
 func newToolUseIDSanitizer() *toolUseIDSanitizer {
-	return &toolUseIDSanitizer{
-		mapping:             make(map[string]string),
-		unpairedCallsByName: make(map[string][]string),
-	}
+	return &toolUseIDSanitizer{mapping: make(map[string]string)}
 }
 
 func (s *toolUseIDSanitizer) sanitize(toolID, toolName string, isCall bool) string {
 	if toolID != "" && validToolUseIDPattern.MatchString(toolID) {
 		return toolID
 	}
-	if toolID != "" {
-		if mapped, ok := s.mapping[toolID]; ok {
-			return mapped
+	if mapped, ok := s.mapping[toolID]; ok {
+		if !isCall {
+			s.unpaired = slices.DeleteFunc(s.unpaired, func(c unpairedCall) bool { return c.fallbackID == mapped })
+		}
+		return mapped
+	}
+	if !isCall && toolID == "" {
+		if fallbackID, ok := s.takeUnpaired(toolName); ok {
+			return fallbackID
 		}
 	}
 
-	if isCall || toolID != "" {
-		assignedID := fmt.Sprintf("toolu_fallback_%d", s.nextFallback)
-		s.nextFallback++
-		if toolID != "" {
-			s.mapping[toolID] = assignedID
-		} else {
-			if toolName != "" {
-				s.unpairedCallsByName[toolName] = append(s.unpairedCallsByName[toolName], assignedID)
-			}
-			s.unpairedCallsList = append(s.unpairedCallsList, assignedID)
-		}
-		return assignedID
-	}
-
-	// Response with empty toolID: pair with the oldest pending call for the same tool name,
-	// or the oldest pending call overall.
-	if toolName != "" && len(s.unpairedCallsByName[toolName]) > 0 {
-		assignedID := s.unpairedCallsByName[toolName][0]
-		s.unpairedCallsByName[toolName] = s.unpairedCallsByName[toolName][1:]
-		if idx := slices.Index(s.unpairedCallsList, assignedID); idx >= 0 {
-			s.unpairedCallsList = slices.Delete(s.unpairedCallsList, idx, idx+1)
-		}
-		return assignedID
-	}
-	if len(s.unpairedCallsList) > 0 {
-		assignedID := s.unpairedCallsList[0]
-		s.unpairedCallsList = s.unpairedCallsList[1:]
-		for name, ids := range s.unpairedCallsByName {
-			if idx := slices.Index(ids, assignedID); idx >= 0 {
-				s.unpairedCallsByName[name] = slices.Delete(ids, idx, idx+1)
-				break
-			}
-		}
-		return assignedID
-	}
-
-	assignedID := fmt.Sprintf("toolu_fallback_%d", s.nextFallback)
+	fallbackID := fmt.Sprintf("toolu_fallback_%d", s.nextFallback)
 	s.nextFallback++
-	return assignedID
+	if toolID != "" {
+		s.mapping[toolID] = fallbackID
+	}
+	if isCall {
+		s.unpaired = append(s.unpaired, unpairedCall{fallbackID: fallbackID, toolName: toolName, hasOwnID: toolID != ""})
+	}
+	return fallbackID
+}
+
+// takeUnpaired removes and returns the call that a response without an ID
+// answers: the oldest one for the same tool, or the oldest overall. A call that
+// had no ID either goes first, since a response may still name the other's ID.
+func (s *toolUseIDSanitizer) takeUnpaired(toolName string) (string, bool) {
+	best, bestScore := -1, -1
+	for i, c := range s.unpaired {
+		score := 0
+		if toolName != "" && c.toolName == toolName {
+			score += 2
+		}
+		if !c.hasOwnID {
+			score++
+		}
+		if score > bestScore {
+			best, bestScore = i, score
+		}
+	}
+	if best < 0 {
+		return "", false
+	}
+	fallbackID := s.unpaired[best].fallbackID
+	s.unpaired = slices.Delete(s.unpaired, best, best+1)
+	return fallbackID, true
 }
 
 // validateTools ensures every genai.Tool only contains FunctionDeclarations.
