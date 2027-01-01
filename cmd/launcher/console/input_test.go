@@ -16,8 +16,11 @@ package console
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +30,7 @@ import (
 	"time"
 
 	"github.com/ergochat/readline"
+	"github.com/mattn/go-isatty"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -46,6 +50,12 @@ type fakeTerminal struct {
 
 func newFakeTerminal(t *testing.T) *fakeTerminal {
 	t.Helper()
+	// ergochat/readline enables Windows ANSI console mode on the process stdio
+	// handles whenever FuncIsTerminal reports true, even when Stdin and Stdout
+	// are replaced with pipes. Skip when stdio is not a Windows console.
+	if runtime.GOOS == "windows" && !(isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stdout.Fd())) {
+		t.Skip("readline interactive mode requires Windows console handles on stdin and stdout")
+	}
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("os.Pipe() error = %v", err)
@@ -256,6 +266,29 @@ func startConsole(t *testing.T, ctx context.Context, ft *fakeTerminal, config *l
 	return done
 }
 
+// waitForRawMode waits until raw becomes true or timeout elapses, failing early
+// if done receives before the console enters raw mode.
+func waitForRawMode(raw *atomic.Bool, done <-chan error, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+
+	for !raw.Load() {
+		select {
+		case err := <-done:
+			if err != nil {
+				return fmt.Errorf("Run() exited before waiting for a line: %w", err)
+			}
+			return errors.New("Run() exited before waiting for a line")
+		case <-timer.C:
+			return errors.New("the console never waited for a line")
+		case <-ticker.C:
+		}
+	}
+	return nil
+}
+
 func waitForRun(t *testing.T, done <-chan error) {
 	t.Helper()
 	select {
@@ -348,12 +381,8 @@ func TestConsoleEndingAtPromptRestoresTerminal(t *testing.T) {
 			defer cancel()
 			done := startConsole(t, ctx, ft, config)
 
-			deadline := time.Now().Add(5 * time.Second)
-			for !ft.raw.Load() {
-				if time.Now().After(deadline) {
-					t.Fatal("the console never waited for a line")
-				}
-				time.Sleep(time.Millisecond)
+			if err := waitForRawMode(&ft.raw, done, 5*time.Second); err != nil {
+				t.Fatal(err)
 			}
 			if tc.keys != "" {
 				ft.press(t, tc.keys)
@@ -367,4 +396,66 @@ func TestConsoleEndingAtPromptRestoresTerminal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWaitForRawMode(t *testing.T) {
+	t.Run("early error fails fast", func(t *testing.T) {
+		var raw atomic.Bool
+		done := make(chan error, 1)
+		wantErr := errors.New("boom")
+		done <- wantErr
+
+		start := time.Now()
+		err := waitForRawMode(&raw, done, 5*time.Second)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("waitForRawMode() error = %v, want %v", err, wantErr)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("waitForRawMode() took %v on early error, want fast failure", elapsed)
+		}
+	})
+
+	t.Run("early nil exit fails fast", func(t *testing.T) {
+		var raw atomic.Bool
+		done := make(chan error, 1)
+		done <- nil
+
+		start := time.Now()
+		err := waitForRawMode(&raw, done, 5*time.Second)
+		if err == nil {
+			t.Fatal("waitForRawMode() error = nil, want non-nil error")
+		}
+		if !strings.Contains(err.Error(), "Run() exited") {
+			t.Errorf("waitForRawMode() error = %v, want early-exit error", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("waitForRawMode() took %v on early exit, want fast failure", elapsed)
+		}
+	})
+
+	t.Run("returns nil when raw mode is entered", func(t *testing.T) {
+		var raw atomic.Bool
+		done := make(chan error, 1)
+		go func() {
+			time.Sleep(5 * time.Millisecond)
+			raw.Store(true)
+		}()
+
+		if err := waitForRawMode(&raw, done, 5*time.Second); err != nil {
+			t.Fatalf("waitForRawMode() error = %v, want nil", err)
+		}
+	})
+
+	t.Run("times out when console never enters raw mode", func(t *testing.T) {
+		var raw atomic.Bool
+		done := make(chan error, 1)
+
+		err := waitForRawMode(&raw, done, 10*time.Millisecond)
+		if err == nil {
+			t.Fatal("waitForRawMode() error = nil, want timeout error")
+		}
+		if !strings.Contains(err.Error(), "never waited for a line") {
+			t.Errorf("waitForRawMode() error = %v, want timeout error", err)
+		}
+	})
 }
