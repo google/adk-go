@@ -96,6 +96,18 @@ func TestIdentityAwareProxyStripsPrefix(t *testing.T) {
 			email:   prefix,
 			wantErr: true,
 		},
+		{
+			name:    "whitespace-only id is rejected",
+			id:      prefix + "   ",
+			email:   prefix + "alice@example.com",
+			wantErr: true,
+		},
+		{
+			name:    "whitespace-only email is rejected",
+			id:      prefix + "108100000000000000000",
+			email:   prefix + "\t",
+			wantErr: true,
+		},
 	}
 
 	iap := &identityAwareProxy{}

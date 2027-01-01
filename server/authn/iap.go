@@ -75,7 +75,7 @@ func parseIAPHeader(r *http.Request, name string) (string, error) {
 	if !found {
 		return "", fmt.Errorf("%w: %s header is missing the expected prefix", ErrUnauthenticated, name)
 	}
-	if val == "" {
+	if strings.TrimSpace(val) == "" {
 		return "", fmt.Errorf("%w: %s header has an empty value", ErrUnauthenticated, name)
 	}
 	return val, nil
