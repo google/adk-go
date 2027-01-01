@@ -18,6 +18,7 @@ package skill
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -41,12 +42,37 @@ var (
 // Frontmatter represents the YAML metadata at the top of a SKILL.md file.
 // For more details, see https://agentskills.io/specification#frontmatter.
 type Frontmatter struct {
-	Name          string            `yaml:"name"`
-	Description   string            `yaml:"description"`
-	License       string            `yaml:"license,omitempty"`
-	Compatibility string            `yaml:"compatibility,omitempty"`
-	Metadata      map[string]string `yaml:"metadata,omitempty"`
-	AllowedTools  []string          `yaml:"allowed-tools,omitempty"`
+	Name          string `yaml:"name"`
+	Description   string `yaml:"description"`
+	License       string `yaml:"license,omitempty"`
+	Compatibility string `yaml:"compatibility,omitempty"`
+	// Metadata holds the metadata of the skill. A value that is a list or a
+	// mapping in SKILL.md is held as its JSON text.
+	Metadata     map[string]string `yaml:"metadata,omitempty"`
+	AllowedTools []string          `yaml:"allowed-tools,omitempty"`
+}
+
+// metadataValue decodes one metadata value into the string Frontmatter.Metadata
+// holds. The specification has only strings there, but published skills also
+// have lists and mappings, and adk-python's Frontmatter accepts any value.
+type metadataValue string
+
+func (v *metadataValue) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		return node.Decode((*string)(v))
+	}
+	var decoded any
+	if err := node.Decode(&decoded); err != nil {
+		return err
+	}
+	var text strings.Builder
+	enc := json.NewEncoder(&text)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(decoded); err != nil {
+		return fmt.Errorf("line %d: metadata value has no JSON form: %w", node.Line, err)
+	}
+	*v = metadataValue(strings.TrimSuffix(text.String(), "\n"))
+	return nil
 }
 
 // frontmatterYAML keeps the public Frontmatter representation stable while
@@ -61,13 +87,13 @@ type Frontmatter struct {
 // a null value, a merge key and an alias key alike, so a non-zero Kind means
 // the key is present exactly when yaml.v3 would have decoded it.
 type frontmatterYAML struct {
-	Name                   string            `yaml:"name"`
-	Description            string            `yaml:"description"`
-	License                string            `yaml:"license,omitempty"`
-	Compatibility          string            `yaml:"compatibility,omitempty"`
-	Metadata               map[string]string `yaml:"metadata,omitempty"`
-	AllowedTools           yaml.Node         `yaml:"allowed-tools"`
-	AllowedToolsUnderscore yaml.Node         `yaml:"allowed_tools"`
+	Name                   string                   `yaml:"name"`
+	Description            string                   `yaml:"description"`
+	License                string                   `yaml:"license,omitempty"`
+	Compatibility          string                   `yaml:"compatibility,omitempty"`
+	Metadata               map[string]metadataValue `yaml:"metadata,omitempty"`
+	AllowedTools           yaml.Node                `yaml:"allowed-tools"`
+	AllowedToolsUnderscore yaml.Node                `yaml:"allowed_tools"`
 }
 
 // decodeAllowedTools decodes an allowed-tools value read under key, which
@@ -150,12 +176,19 @@ func (f *frontmatterYAML) toFrontmatter() (*Frontmatter, error) {
 			return nil, err
 		}
 	}
+	var metadata map[string]string
+	if f.Metadata != nil {
+		metadata = make(map[string]string, len(f.Metadata))
+		for key, value := range f.Metadata {
+			metadata[key] = string(value)
+		}
+	}
 	return &Frontmatter{
 		Name:          f.Name,
 		Description:   f.Description,
 		License:       f.License,
 		Compatibility: f.Compatibility,
-		Metadata:      f.Metadata,
+		Metadata:      metadata,
 		AllowedTools:  allowedTools,
 	}, nil
 }

@@ -55,6 +55,21 @@ func TestFileSystemSource_ListFrontmatters(t *testing.T) {
 			},
 		},
 		{
+			name: "Metadata that is not a string does not fail the listing",
+			source: NewFileSystemSource(plainFS{fstest.MapFS{
+				"cli-skill/SKILL.md": &fstest.MapFile{
+					Data: []byte("---\nname: cli-skill\ndescription: test\nmetadata:\n  requires:\n    bins:\n      - agents-cli\n---\n"),
+				},
+				"weather-skill/SKILL.md": &fstest.MapFile{
+					Data: []byte("---\nname: weather-skill\ndescription: test\n---\n"),
+				},
+			}}),
+			want: []*Frontmatter{
+				{Name: "cli-skill", Description: "test", Metadata: map[string]string{"requires": `{"bins":["agents-cli"]}`}},
+				{Name: "weather-skill", Description: "test"},
+			},
+		},
+		{
 			name: "Allowed tools formats",
 			source: NewFileSystemSource(plainFS{fstest.MapFS{
 				"spec-skill/SKILL.md": &fstest.MapFile{
