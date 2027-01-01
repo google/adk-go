@@ -17,7 +17,6 @@ package anthropicmodel
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"net/url"
@@ -30,6 +29,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal/converters"
+	"google.golang.org/adk/v2/internal/typeutil"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -597,7 +597,7 @@ func serializeFunctionResponseData(respData map[string]any) string {
 		}
 	}
 
-	if encoded, err := json.Marshal(respData); err == nil {
+	if encoded, err := typeutil.MarshalJSONNoHTMLEscape(respData); err == nil {
 		return string(encoded)
 	}
 	return ""
@@ -610,7 +610,7 @@ func formatArbitraryValue(val any) string {
 	if s, ok := val.(string); ok {
 		return s
 	}
-	if encoded, err := json.Marshal(val); err == nil {
+	if encoded, err := typeutil.MarshalJSONNoHTMLEscape(val); err == nil {
 		return string(encoded)
 	}
 	return fmt.Sprint(val)

@@ -236,6 +236,30 @@ func TestBuildParams_FunctionCall(t *testing.T) {
 	}
 }
 
+func TestBuildParams_ToolTrafficKeepsHTMLCharacters(t *testing.T) {
+	params, err := buildParams("fallback", &model.LLMRequest{Contents: []*genai.Content{
+		modelContent(&genai.Part{FunctionCall: &genai.FunctionCall{
+			ID: "call_1", Name: "fetch", Args: map[string]any{"url": "https://example.com/?a=1&b=2"},
+		}}),
+		userContent(&genai.Part{FunctionResponse: &genai.FunctionResponse{
+			ID: "call_1", Name: "fetch", Response: map[string]any{"html": "<b>hi</b>"},
+		}}),
+	}})
+	if err != nil {
+		t.Fatalf("buildParams() err = %v", err)
+	}
+	items := params.Input.OfInputItemList
+	if len(items) != 2 || items[0].OfFunctionCall == nil || items[1].OfFunctionCallOutput == nil {
+		t.Fatalf("input items = %+v, want a call and its output", items)
+	}
+	if got, want := items[0].OfFunctionCall.Arguments, `{"url":"https://example.com/?a=1&b=2"}`; got != want {
+		t.Errorf("arguments = %s, want %s", got, want)
+	}
+	if got, want := items[1].OfFunctionCallOutput.Output.OfString.Value, `{"html":"<b>hi</b>"}`; got != want {
+		t.Errorf("output = %s, want %s", got, want)
+	}
+}
+
 func TestBuildParams_JSONSchema(t *testing.T) {
 	req := &model.LLMRequest{
 		Contents: []*genai.Content{genai.NewContentFromText("respond JSON", genai.RoleUser)},

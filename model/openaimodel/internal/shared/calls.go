@@ -15,10 +15,11 @@
 package shared
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/typeutil"
 )
 
 // CallTracker helps us manage function call IDs, ensuring that function responses
@@ -68,7 +69,7 @@ func MarshalFunctionArgs(args map[string]any) (string, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
-	encoded, err := json.Marshal(args)
+	encoded, err := typeutil.MarshalJSONNoHTMLEscape(args)
 	if err != nil {
 		return "", fmt.Errorf("openai: marshal function args: %w", err)
 	}
