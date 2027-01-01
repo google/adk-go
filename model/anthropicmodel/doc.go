@@ -147,6 +147,8 @@
 //	| ServiceTier                  | Rejected |
 //	| AudioTranscriptionConfig     | Rejected |
 //	| ContinuationToken            | Rejected |
+//	| GenerationOutputConfig       | Rejected |
+//	| Store                        | Rejected |
 //
 // The rejections of HTTPOptions fields and Labels apply to values set on the
 // agent's GenerateContentConfig. From agent.RunConfig.HTTPOptions, which
