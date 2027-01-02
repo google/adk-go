@@ -16,7 +16,6 @@ package workflow
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -422,7 +421,7 @@ func defaultValidateInput(data any, schema *jsonschema.Resolved) (any, error) {
 		if !schemaIsString(schema) {
 			// Step 1: try JSON parse
 			var parsed any
-			if err := json.Unmarshal([]byte(text), &parsed); err == nil {
+			if err := typeutil.UnmarshalJSON([]byte(text), &parsed); err == nil {
 				if err := schema.Validate(parsed); err == nil {
 					return parsed, nil
 				}

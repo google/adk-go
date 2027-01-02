@@ -15,7 +15,6 @@
 package workflow
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -23,6 +22,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/typeutil"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -158,7 +158,7 @@ func projectTextOntoSchema(s string, schema *jsonschema.Resolved) (any, bool) {
 		return nil, false
 	}
 	var parsed any
-	if err := json.Unmarshal([]byte(s), &parsed); err != nil {
+	if err := typeutil.UnmarshalJSON([]byte(s), &parsed); err != nil {
 		return nil, false
 	}
 	if err := schema.Validate(parsed); err != nil {
