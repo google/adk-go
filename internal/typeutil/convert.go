@@ -16,10 +16,28 @@
 package typeutil
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
+	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
+)
+
+// maxExactFloatInt is 2^53, the largest magnitude integer that IEEE-754 float64
+// represents consecutively without rounding. Integers within [-2^53, 2^53] keep
+// float64 for compatibility with standard encoding/json into any, while larger
+// 64-bit integers stay int64/uint64 so they are not rounded across boundaries.
+const maxExactFloatInt = 1 << 53
+
+var (
+	jsonNumberType   = reflect.TypeFor[json.Number]()
+	mapStringAnyType = reflect.TypeFor[map[string]any]()
+	sliceAnyType     = reflect.TypeFor[[]any]()
 )
 
 // ConvertToWithJSONSchema converts the given value to another type using json marshal/unmarshal.
@@ -32,25 +50,12 @@ func ConvertToWithJSONSchema[From, To any](v From, resolvedSchema *jsonschema.Re
 		return zero, err
 	}
 	if resolvedSchema != nil {
-		// Validate the JSON-decoded form rather than the Go value:
-		// struct validation can't account for `omitempty` or custom
-		// marshaling (see
-		// https://github.com/google/jsonschema-go/issues/23).
-		var decoded any
-		if err := json.Unmarshal(rawArgs, &decoded); err != nil {
-			return zero, err
-		}
-		// An absent input (e.g. a tool invoked with no arguments)
-		// should satisfy an object schema.
-		if decoded == nil && schemaExpectsObject(resolvedSchema) {
-			decoded = map[string]any{}
-		}
-		if err := resolvedSchema.Validate(decoded); err != nil {
+		if err := validateJSON(rawArgs, resolvedSchema); err != nil {
 			return zero, err
 		}
 	}
 	var typed To
-	if err := json.Unmarshal(rawArgs, &typed); err != nil {
+	if err := UnmarshalJSON(rawArgs, &typed); err != nil {
 		return zero, err
 	}
 	return typed, nil
@@ -66,14 +71,163 @@ func ValidateWithJSONSchema(v any, resolvedSchema *jsonschema.Resolved) error {
 	if err != nil {
 		return err
 	}
+	return validateJSON(rawArgs, resolvedSchema)
+}
+
+func validateJSON(rawArgs []byte, resolvedSchema *jsonschema.Resolved) error {
+	// Validate the JSON-decoded form rather than the Go value:
+	// struct validation can't account for `omitempty` or custom
+	// marshaling (see
+	// https://github.com/google/jsonschema-go/issues/23).
 	var decoded any
-	if err := json.Unmarshal(rawArgs, &decoded); err != nil {
+	if err := UnmarshalJSON(rawArgs, &decoded); err != nil {
 		return err
 	}
+	// An absent input (e.g. a tool invoked with no arguments)
+	// should satisfy an object schema.
 	if decoded == nil && schemaExpectsObject(resolvedSchema) {
 		decoded = map[string]any{}
 	}
 	return resolvedSchema.Validate(decoded)
+}
+
+// UnmarshalJSON unmarshals JSON into dst while preserving 64-bit integers beyond
+// float64's exact integer range (|n| > 2^53) as int64 or uint64 when decoding
+// into any/map/slice destinations. Numbers with decimals or exponents, and
+// integers within [-2^53, 2^53], still decode to float64.
+func UnmarshalJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("unexpected trailing JSON content")
+		}
+		return err
+	}
+	return normalizeReflect(reflect.ValueOf(dst))
+}
+
+func parseJSONNumber(n json.Number) (any, error) {
+	s := n.String()
+	if !strings.ContainsAny(s, ".eE") {
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			if i >= -maxExactFloatInt && i <= maxExactFloatInt {
+				return float64(i), nil
+			}
+			return i, nil
+		}
+		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return u, nil
+		}
+	}
+	return strconv.ParseFloat(s, 64)
+}
+
+func normalizeAny(v any) (any, error) {
+	switch val := v.(type) {
+	case json.Number:
+		return parseJSONNumber(val)
+	case map[string]any:
+		for k, item := range val {
+			n, err := normalizeAny(item)
+			if err != nil {
+				return nil, err
+			}
+			val[k] = n
+		}
+		return val, nil
+	case []any:
+		for i, item := range val {
+			n, err := normalizeAny(item)
+			if err != nil {
+				return nil, err
+			}
+			val[i] = n
+		}
+		return val, nil
+	default:
+		return val, nil
+	}
+}
+
+func normalizeReflect(v reflect.Value) error {
+	for v.IsValid() && v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil
+		}
+		v = v.Elem()
+	}
+	if !v.IsValid() {
+		return nil
+	}
+	switch v.Kind() {
+	case reflect.Interface:
+		if v.IsNil() {
+			return nil
+		}
+		elem := v.Elem()
+		if elem.Type() == jsonNumberType {
+			num, err := parseJSONNumber(elem.Interface().(json.Number))
+			if err != nil {
+				return err
+			}
+			if v.CanSet() {
+				v.Set(reflect.ValueOf(num))
+			}
+			return nil
+		}
+		return normalizeReflect(elem)
+	case reflect.Map:
+		if v.IsNil() {
+			return nil
+		}
+		if v.Type() == mapStringAnyType {
+			_, err := normalizeAny(v.Interface())
+			return err
+		}
+		for iter := v.MapRange(); iter.Next(); {
+			mv := iter.Value()
+			if mv.Kind() == reflect.Interface && !mv.IsNil() && mv.Elem().Type() == jsonNumberType {
+				num, err := parseJSONNumber(mv.Elem().Interface().(json.Number))
+				if err != nil {
+					return err
+				}
+				v.SetMapIndex(iter.Key(), reflect.ValueOf(num))
+				continue
+			}
+			if err := normalizeReflect(mv); err != nil {
+				return err
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if v.Kind() == reflect.Slice && v.IsNil() {
+			return nil
+		}
+		if v.Type() == sliceAnyType {
+			_, err := normalizeAny(v.Interface())
+			return err
+		}
+		for i := range v.Len() {
+			if err := normalizeReflect(v.Index(i)); err != nil {
+				return err
+			}
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			f := v.Field(i)
+			if !f.CanSet() {
+				continue
+			}
+			if err := normalizeReflect(f); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // schemaExpectsObject reports whether the resolved schema's root type

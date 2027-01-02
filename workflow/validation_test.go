@@ -17,6 +17,7 @@ package workflow
 import (
 	"errors"
 	"iter"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1037,4 +1038,116 @@ func TestValidateNodeOutgoingEdgesDeterministicOrder(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "edge validation failed for alpha") {
 		t.Fatalf("New() error = %v, want deterministic alpha failure first", err)
 	}
+}
+
+func TestWorkflowEdge_PreservesLargeInt64(t *testing.T) {
+	type idPayload struct {
+		ID int64 `json:"id"`
+	}
+	objSchema := &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"id": {Type: "integer"},
+		},
+		Required: []string{"id"},
+	}
+	exactConst := any(int64(9007199254740993))
+	exactObjSchema := &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"id": {Type: "integer", Const: &exactConst},
+		},
+		Required: []string{"id"},
+	}
+
+	tests := []struct {
+		name      string
+		id        int64
+		src       string // "typed", "json", "projected"
+		inSchema  *jsonschema.Schema
+		outSchema *jsonschema.Schema
+	}{
+		{name: "ordinary_typed_no_schema", id: 42, src: "typed"},
+		{name: "ordinary_typed_with_schema", id: 42, src: "typed", inSchema: objSchema},
+		{name: "ordinary_json_with_schema", id: 42, src: "json", inSchema: objSchema},
+		{name: "ordinary_projected_no_schema", id: 42, src: "projected", outSchema: objSchema},
+		{name: "large_typed_with_schema", id: 9007199254740993, src: "typed", inSchema: objSchema},
+		{name: "large_negative_typed_with_schema", id: -9007199254740993, src: "typed", inSchema: objSchema},
+		{name: "large_json_with_schema", id: 9007199254740993, src: "json", inSchema: objSchema},
+		{name: "large_projected_no_schema", id: 9007199254740993, src: "projected", outSchema: objSchema},
+		{name: "large_typed_exact_const_schema", id: 9007199254740993, src: "typed", inSchema: exactObjSchema},
+		{name: "large_json_exact_const_schema", id: 9007199254740993, src: "json", inSchema: exactObjSchema},
+		{name: "large_projected_exact_const_schema", id: 9007199254740993, src: "projected", outSchema: exactObjSchema},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var producer *FunctionNode
+			switch tc.src {
+			case "typed":
+				producer = NewFunctionNode("source", func(agent.Context, any) (idPayload, error) {
+					return idPayload{ID: tc.id}, nil
+				}, NodeConfig{})
+			case "json":
+				producer = NewFunctionNode("source", func(agent.Context, any) (string, error) {
+					return `{"id":` + strconv.FormatInt(tc.id, 10) + `}`, nil
+				}, NodeConfig{})
+			case "projected":
+				var err error
+				producer, err = NewFunctionNodeWithSchema("source", func(agent.Context, any) (string, error) {
+					return `{"id":` + strconv.FormatInt(tc.id, 10) + `}`, nil
+				}, nil, tc.outSchema, NodeConfig{})
+				if err != nil {
+					t.Fatalf("NewFunctionNodeWithSchema(source): %v", err)
+				}
+			}
+
+			var got int64
+			var called bool
+			sink, err := NewFunctionNodeWithSchema("sink", func(_ agent.Context, in idPayload) (any, error) {
+				called = true
+				got = in.ID
+				return nil, nil
+			}, tc.inSchema, nil, NodeConfig{})
+			if err != nil {
+				t.Fatalf("NewFunctionNodeWithSchema(sink): %v", err)
+			}
+
+			w := mustNew(t, Chain(Start, producer, sink))
+			for _, err := range w.Run(newSeededMockCtx(t)) {
+				if err != nil {
+					t.Fatalf("w.Run() error = %v", err)
+				}
+			}
+			if !called {
+				t.Fatal("sink was not called")
+			}
+			if got != tc.id {
+				t.Errorf("sink got ID = %d, want %d", got, tc.id)
+			}
+		})
+	}
+
+	t.Run("exact_const_schema_rejects_rounded_value", func(t *testing.T) {
+		producer := NewFunctionNode("source", func(agent.Context, any) (idPayload, error) {
+			return idPayload{ID: 9007199254740992}, nil
+		}, NodeConfig{})
+		sink, err := NewFunctionNodeWithSchema("sink", func(_ agent.Context, in idPayload) (any, error) {
+			return in, nil
+		}, exactObjSchema, nil, NodeConfig{})
+		if err != nil {
+			t.Fatalf("NewFunctionNodeWithSchema(sink): %v", err)
+		}
+		w := mustNew(t, Chain(Start, producer, sink))
+		var runErr error
+		for _, err := range w.Run(newSeededMockCtx(t)) {
+			if err != nil {
+				runErr = err
+				break
+			}
+		}
+		if runErr == nil {
+			t.Fatal("expected const schema rejection for 9007199254740992, got nil")
+		}
+	})
 }
