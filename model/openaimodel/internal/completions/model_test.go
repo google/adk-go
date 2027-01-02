@@ -215,6 +215,28 @@ func TestModel_GenerateStream_ToolArgumentsAcrossChunks(t *testing.T) {
 	}
 }
 
+func TestModel_GenerateStream_ParallelToolCallsWithReusedIndex(t *testing.T) {
+	rig := newTestRig(t, serveSSE(
+		`{"id":"c","model":"m","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Lisbon\"}"}}]}}]}`,
+		`{"id":"c","model":"m","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{\"zone\":\"WET\"}"}}]}}]}`,
+		`{"id":"c","model":"m","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+	))
+	got, err := ask(t, rig.model(t), true)
+	if err != nil {
+		t.Fatalf("GenerateContent() err = %v", err)
+	}
+	final := got[len(got)-1]
+	var names []string
+	for _, part := range final.Content.Parts {
+		if part.FunctionCall != nil {
+			names = append(names, part.FunctionCall.Name)
+		}
+	}
+	if len(names) != 2 || names[0] != "get_weather" || names[1] != "get_time" {
+		t.Fatalf("calls = %#v, want get_weather and get_time", names)
+	}
+}
+
 func TestModel_GenerateStream_RefusalDeltas(t *testing.T) {
 	rig := newTestRig(t, serveSSE(
 		`{"id":"c","model":"m","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","refusal":"I cannot "}}]}`,

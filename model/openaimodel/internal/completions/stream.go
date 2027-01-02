@@ -46,6 +46,13 @@ type streamTranslator struct {
 	// every chunk. The latest report is the turn's total either way, which is
 	// also how adk-python's LiteLLM path reads it.
 	usage *openai.CompletionUsage
+	// toolCallIndexByID maps a streamed call id to the accumulator slot chosen
+	// for it. Some servers reuse index 0, or omit the index, for every parallel
+	// call; the accumulator would otherwise merge those calls into one.
+	toolCallIndexByID map[string]int64
+	toolCallIDByIndex map[int64]string
+	nextToolCallIndex int64
+	lastToolCallIndex int64
 }
 
 // newStreamTranslator returns a translator for one streamed turn.
@@ -65,6 +72,7 @@ func (t *streamTranslator) process(chunk openai.ChatCompletionChunk) (*genai.Gen
 	if t.id != "" {
 		chunk.ID = t.id
 	}
+	t.normalizeToolCallIndexes(&chunk)
 	// A chunk still refused, for a choice index beyond the accumulator's bound
 	// or a tool-call index growing it too far, leaves the snapshot untouched.
 	// Its text is still yielded below, but a call exists only in the snapshot.
@@ -88,6 +96,50 @@ func (t *streamTranslator) process(chunk openai.ChatCompletionChunk) (*genai.Gen
 		return shared.SinglePartResponse(&genai.Part{Text: delta.Refusal}), nil
 	}
 	return nil, nil
+}
+
+func (t *streamTranslator) normalizeToolCallIndexes(chunk *openai.ChatCompletionChunk) {
+	if t.toolCallIndexByID == nil {
+		t.toolCallIndexByID = map[string]int64{}
+		t.toolCallIDByIndex = map[int64]string{}
+	}
+	for choiceIndex := range chunk.Choices {
+		for callIndex := range chunk.Choices[choiceIndex].Delta.ToolCalls {
+			call := &chunk.Choices[choiceIndex].Delta.ToolCalls[callIndex]
+			call.Index = t.slotForToolCall(call.ID, call.Index)
+		}
+	}
+}
+
+func (t *streamTranslator) slotForToolCall(id string, reported int64) int64 {
+	if id != "" {
+		if index, ok := t.toolCallIndexByID[id]; ok {
+			t.lastToolCallIndex = index
+			return index
+		}
+		index := reported
+		if owner, taken := t.toolCallIDByIndex[index]; taken && owner != id {
+			index = t.nextToolCallIndex
+		}
+		for {
+			if _, taken := t.toolCallIDByIndex[index]; !taken {
+				break
+			}
+			index++
+		}
+		t.toolCallIndexByID[id] = index
+		t.toolCallIDByIndex[index] = id
+		if index >= t.nextToolCallIndex {
+			t.nextToolCallIndex = index + 1
+		}
+		t.lastToolCallIndex = index
+		return index
+	}
+	if _, taken := t.toolCallIDByIndex[reported]; taken {
+		t.lastToolCallIndex = reported
+		return reported
+	}
+	return t.lastToolCallIndex
 }
 
 // carriesToolCall reports whether any choice in chunk carries a tool-call delta.
