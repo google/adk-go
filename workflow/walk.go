@@ -58,7 +58,7 @@ func walkAgents(edges []Edge) []agent.Agent {
 		case *AgentNode:
 			agents = append(agents, n.agent)
 		case *WorkflowNode:
-			visitAll(n.subWorkflow.graph.allEdges())
+			visitAll(n.subWorkflow.graph.walkEdges)
 		case *ParallelWorker:
 			visit(n.wrapped)
 		}

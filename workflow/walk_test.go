@@ -15,7 +15,6 @@
 package workflow_test
 
 import (
-	"slices"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -61,14 +60,11 @@ func newWalkParallelWorker(t *testing.T, wrapped workflow.Node) *workflow.Parall
 	return n
 }
 
-// walkedNames returns the names of the agents WalkAgents returns for edges,
-// sorted, since the walk promises no order.
 func walkedNames(edges []workflow.Edge) []string {
 	var names []string
 	for _, a := range workflowwalk.WalkAgents(edges) {
 		names = append(names, a.Name())
 	}
-	slices.Sort(names)
 	return names
 }
 
@@ -97,7 +93,7 @@ func TestWalkAgents(t *testing.T) {
 					{From: middle, To: last},
 				}
 			},
-			want: []string{"last", "middle"},
+			want: []string{"middle", "last"},
 		},
 		{
 			// Every node on an edge counts, including one no edge leads to.
@@ -116,7 +112,7 @@ func TestWalkAgents(t *testing.T) {
 					workflow.Chain(workflow.Start, newWalkAgentNode(t, newWalkAgent(t, "buried"))))
 				return workflow.Chain(workflow.Start, newWalkAgentNode(t, newWalkAgent(t, "outer")), inner)
 			},
-			want: []string{"buried", "outer"},
+			want: []string{"outer", "buried"},
 		},
 		{
 			name: "the agent a ParallelWorker runs",
