@@ -21,10 +21,10 @@ import (
 	"io/fs"
 	"iter"
 	"path"
-	"regexp"
-	"slices"
+	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"google.golang.org/genai"
 
@@ -72,15 +72,14 @@ func instructionsRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 	}
 }
 
-// The regex to find placeholders like {variable} or {artifact.file_name}.
-var placeholderRegex = regexp.MustCompile(`{+[^{}]*}+`)
-
-// A placeholder directly after one of these bytes is literal text, e.g.
-// "${expression}" or "\{expression}". adk-python expresses this as the
-// negative lookbehind (?<![\$\{\\]), which RE2 does not support. The { from
-// that lookbehind is not needed here: {+ always starts a match at the first
-// brace of a run, so a match is never preceded by {.
-const literalPlaceholderPrefixes = `$\`
+// isLiteralPlaceholderPrefix reports whether a placeholder directly after b is
+// literal text, e.g. "${expression}" or "\{expression}". adk-python expresses
+// this as the negative lookbehind (?<![\$\{\\]). The { from that lookbehind is
+// not needed here: findNextPlaceholder always starts a match at the first brace
+// of a run, so a match is never preceded by {.
+func isLiteralPlaceholderPrefix(b byte) bool {
+	return b == '$' || b == '\\'
+}
 
 func appendInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State) error {
 	if agentState.InstructionProvider != nil {
@@ -148,19 +147,51 @@ func (s invocationSource) ReadonlyState() session.ReadonlyState {
 	return s.Session().State()
 }
 
+// templateLookup lazily caches the state and artifacts handles for one
+// injectState pass while keeping templateSource concrete via S to avoid
+// per-call interface boxing.
+type templateLookup[S templateSource] struct {
+	src             S
+	state           session.ReadonlyState
+	stateLoaded     bool
+	artifacts       agent.Artifacts
+	artifactsLoaded bool
+}
+
+func (l *templateLookup[S]) readonlyState() session.ReadonlyState {
+	if !l.stateLoaded {
+		l.state = l.src.ReadonlyState()
+		l.stateLoaded = true
+	}
+	return l.state
+}
+
+func (l *templateLookup[S]) loadArtifacts() agent.Artifacts {
+	if !l.artifactsLoaded {
+		l.artifacts = l.src.Artifacts()
+		l.artifactsLoaded = true
+	}
+	return l.artifacts
+}
+
 // replaceMatch is the Go equivalent of the _replace_match async function in the Python code.
 func replaceMatch(ctx context.Context, src templateSource, match string) (string, error) {
+	lookup := templateLookup[templateSource]{src: src}
+	return lookup.replaceMatch(ctx, match)
+}
+
+func (l *templateLookup[S]) replaceMatch(ctx context.Context, match string) (string, error) {
 	// Trim curly braces: "{var_name}" -> "var_name"
-	varName := strings.TrimSpace(strings.Trim(match, "{}"))
+	varName := strings.TrimSpace(trimBraces(match))
 	optional := false
-	if strings.HasSuffix(varName, "?") {
+	if after, ok := strings.CutSuffix(varName, "?"); ok {
 		optional = true
-		varName = strings.TrimSuffix(varName, "?")
+		varName = after
 	}
 
 	if after, ok := strings.CutPrefix(varName, "artifact."); ok {
 		fileName := after
-		artifacts := src.Artifacts()
+		artifacts := l.loadArtifacts()
 		if artifacts == nil {
 			return "", fmt.Errorf("artifact service is not initialized")
 		}
@@ -180,7 +211,7 @@ func replaceMatch(ctx context.Context, src templateSource, match string) (string
 
 	// A fake agent.Context, such as one built on agent.ContextMock, can have
 	// no state.
-	state := src.ReadonlyState()
+	state := l.readonlyState()
 	if state == nil {
 		return "", fmt.Errorf("session state is not available")
 	}
@@ -192,11 +223,34 @@ func replaceMatch(ctx context.Context, src templateSource, match string) (string
 		return "", err
 	}
 
-	if value == nil {
-		return "", nil
-	}
+	return formatStateValue(value), nil
+}
 
-	return fmt.Sprintf("%v", value), nil
+func formatStateValue(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case int:
+		return strconv.Itoa(v)
+	case bool:
+		return strconv.FormatBool(v)
+	default:
+		return fmt.Sprintf("%v", v)
+	}
+}
+
+func trimBraces(s string) string {
+	start := 0
+	for start < len(s) && (s[start] == '{' || s[start] == '}') {
+		start++
+	}
+	end := len(s)
+	for end > start && (s[end-1] == '{' || s[end-1] == '}') {
+		end--
+	}
+	return s[start:end]
 }
 
 // artifactText renders a loaded artifact for an instruction. A text artifact
@@ -289,18 +343,44 @@ func hasTextFileExtension(name string) bool {
 // calls and which uses the XID_* properties, rejects them as well. A few
 // other compatibility characters that are not stable under NFKC, such as
 // U+037A, are ID_* but not XID_* and are still accepted here.
+func isASCIIIDStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isASCIIIDContinue(b byte) bool {
+	return isASCIIIDStart(b) || (b >= '0' && b <= '9')
+}
+
 func isIdentifier(s string) bool {
 	if s == "" {
 		return false
 	}
-	for i, r := range s {
-		if i == 0 {
-			if r != '_' && !isIDStart(r) {
-				return false
-			}
-		} else if !isIDContinue(r) {
+	var i int
+	if c := s[0]; c < utf8.RuneSelf {
+		if !isASCIIIDStart(c) {
 			return false
 		}
+		i = 1
+	} else {
+		r, size := utf8.DecodeRuneInString(s)
+		if !isIDStart(r) {
+			return false
+		}
+		i = size
+	}
+	for i < len(s) {
+		if c := s[i]; c < utf8.RuneSelf {
+			if !isASCIIIDContinue(c) {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !isIDContinue(r) {
+			return false
+		}
+		i += size
 	}
 	return true
 }
@@ -320,19 +400,51 @@ func isIDContinue(r rune) bool {
 
 // isValidStateName checks if the variable name is a valid state name.
 func isValidStateName(varName string) bool {
-	parts := strings.Split(varName, ":")
-	if len(parts) == 1 {
+	colon := strings.IndexByte(varName, ':')
+	if colon < 0 {
 		return isIdentifier(varName)
 	}
+	switch varName[:colon+1] {
+	case appPrefix, userPrefix, tempPrefix:
+		// ':' is not an identifier character, so any additional colon in the
+		// suffix is rejected by isIdentifier.
+		return isIdentifier(varName[colon+1:])
+	default:
+		return false
+	}
+}
 
-	if len(parts) == 2 {
-		prefix := parts[0] + ":"
-		validPrefixes := []string{appPrefix, userPrefix, tempPrefix}
-		if slices.Contains(validPrefixes, prefix) {
-			return isIdentifier(parts[1])
+// findNextPlaceholder returns the byte span [start, end) of the next
+// `{+[^{}]*}+` match in s starting at or after from.
+func findNextPlaceholder(s string, from int) (start, end int, ok bool) {
+	open := strings.IndexByte(s[from:], '{')
+	if open < 0 {
+		return 0, 0, false
+	}
+	start = from + open
+	j := start + 1
+	for j < len(s) && s[j] == '{' {
+		j++
+	}
+	for j < len(s) {
+		switch s[j] {
+		case '}':
+			end = j + 1
+			for end < len(s) && s[end] == '}' {
+				end++
+			}
+			return start, end, true
+		case '{':
+			start = j
+			j++
+			for j < len(s) && s[j] == '{' {
+				j++
+			}
+		default:
+			j++
 		}
 	}
-	return false
+	return 0, 0, false
 }
 
 // InjectSessionState populates values in an instruction template from the
@@ -347,37 +459,49 @@ func InjectContextState(ctx agent.Context, template string) (string, error) {
 	return injectState(ctx, ctx, template)
 }
 
-func injectState(ctx context.Context, src templateSource, template string) (string, error) {
-	// Find all matches, then iterate through them, building the result string.
+func injectState[S templateSource](ctx context.Context, src S, template string) (string, error) {
+	lookup := templateLookup[S]{src: src}
 	var result strings.Builder
+	built := false
 	lastIndex := 0
-	matches := placeholderRegex.FindAllStringIndex(template, -1)
+	pos := 0
 
-	for _, matchIndexes := range matches {
-		startIndex, endIndex := matchIndexes[0], matchIndexes[1]
+	for pos < len(template) {
+		startIndex, endIndex, ok := findNextPlaceholder(template, pos)
+		if !ok {
+			break
+		}
+		pos = endIndex
 
 		// Leave literal placeholders in place; they are copied with the
 		// surrounding text.
-		if startIndex > 0 && strings.IndexByte(literalPlaceholderPrefixes, template[startIndex-1]) >= 0 {
+		if startIndex > 0 && isLiteralPlaceholderPrefix(template[startIndex-1]) {
 			continue
 		}
 
-		// Append the text between the last match and this one
-		result.WriteString(template[lastIndex:startIndex])
-
-		// Get the replacement for the current match
 		matchStr := template[startIndex:endIndex]
-		replacement, err := replaceMatch(ctx, src, matchStr)
+		replacement, err := lookup.replaceMatch(ctx, matchStr)
 		if err != nil {
 			return "", err // Propagate the error
 		}
-		result.WriteString(replacement)
+		if !built {
+			if replacement == matchStr {
+				continue
+			}
+			built = true
+			if grow := len(template) - len(matchStr) + len(replacement); grow > 0 {
+				result.Grow(grow)
+			}
+		}
 
+		result.WriteString(template[lastIndex:startIndex])
+		result.WriteString(replacement)
 		lastIndex = endIndex
 	}
 
-	// Append any remaining text after the last match
+	if !built {
+		return template, nil
+	}
 	result.WriteString(template[lastIndex:])
-
 	return result.String(), nil
 }
