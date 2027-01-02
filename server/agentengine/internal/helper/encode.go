@@ -364,18 +364,21 @@ func convertName(path, name string) string {
 		return res
 	}
 
-	l := strings.ToLower(name)
+	// Work on runes: a name can hold non-ASCII letters, and lowercasing can
+	// change how many bytes a letter takes.
+	n := []rune(name)
+	l := []rune(strings.ToLower(name))
 	b := &strings.Builder{}
 	afterUnderscore := true
-	for i := range len(name) {
+	for i := range n {
 		// Ab  => _ab
-		if !afterUnderscore && i > 0 && i+1 < len(name) && name[i] != l[i] && name[i+1] == l[i+1] {
+		if !afterUnderscore && i > 0 && i+1 < len(n) && n[i] != l[i] && n[i+1] == l[i+1] {
 			fmt.Fprintf(b, "_%c", l[i])
 			afterUnderscore = true
 			continue
 		}
 		// aB  => a_b
-		if !afterUnderscore && i+1 < len(name) && name[i] == l[i] && name[i+1] != l[i+1] {
+		if !afterUnderscore && i+1 < len(n) && n[i] == l[i] && n[i+1] != l[i+1] {
 			fmt.Fprintf(b, "%c_", l[i])
 			afterUnderscore = true
 			continue
