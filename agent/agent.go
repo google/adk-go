@@ -172,8 +172,13 @@ func (a *agent) SubAgents() []Agent {
 
 func (a *agent) Run(ctx InvocationContext) iter.Seq2[*session.Event, error] {
 	return telemetry.InstrumentAgent(ctx, ctx, a, func(spanCtx context.Context, yield func(*session.Event, error) bool) {
+		spanCtx, _ = adkcontext.WithNewRunLineage(spanCtx)
 		var aa Agent = a
 		var newCtx context.Context = ctx.WithContext(spanCtx)
+		if newCtx == nil {
+			// Tool and callback contexts do not support WithContext.
+			newCtx = spanCtx
+		}
 
 		icDelta := &InvocationContextDelta{Agent: &aa, Context: &newCtx}
 

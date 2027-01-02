@@ -142,8 +142,8 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 		// for a callback context, both of which log and carry on, and the nil is
 		// dereferenced a few lines below. Neither wrapper reaches this function:
 		// SingleTurnTool does drive a node from inside a tool, but workflow.RunNode
-		// uses the caller's context only to fetch its SubScheduler, and the child
-		// context comes from the scheduler's own parent. Every symbol on that path
+		// takes the scheduler and run lineage from the caller but derives the
+		// child context from the scheduler's parent. Every symbol on that path
 		// is exported, so an out-of-tree caller can still arrive here with either.
 		// Guarding the nil and keeping the old ctx is not the fix either — the
 		// binding only reaches the request processors through the context handed

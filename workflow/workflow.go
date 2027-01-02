@@ -25,6 +25,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adkcontext"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -326,8 +327,7 @@ func (w *Workflow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, er
 // This is used by WorkflowNode to run nested workflows.
 func (w *Workflow) RunNode(ctx agent.Context, input any) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
-		s := newScheduler(ctx, w.graph, w.maxConcurrency)
-		s.workflowName = w.name
+		s := w.newScheduler(ctx)
 		defer s.cleanup()
 		// Seed: schedule START with the supplied input.
 		startState := s.state.EnsureNode(Start.Name())
@@ -336,6 +336,16 @@ func (w *Workflow) RunNode(ctx agent.Context, input any) iter.Seq2[*session.Even
 
 		s.run(yield, false)
 	}
+}
+
+func (w *Workflow) newScheduler(ctx agent.Context) *scheduler {
+	s := newScheduler(ctx, w.graph, w.maxConcurrency)
+	s.workflowName = w.name
+	// The runner's synthetic workflow represents the agent's own run.
+	if !w.isRootWrapper {
+		s.lineage = adkcontext.NewRunLineageNode(ctx)
+	}
+	return s
 }
 
 // userInput extracts the workflow's seed input from the

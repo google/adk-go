@@ -18,12 +18,14 @@ import (
 	"fmt"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adkcontext"
 )
 
 // RunNodeOption configures a single RunNode call.
 type RunNodeOption func(*runNodeOptions)
 
 type runNodeOptions struct {
+	callerLineage          *adkcontext.RunLineageNode
 	customRunID            string
 	useSubBranch           bool
 	overrideBranch         string
@@ -127,9 +129,10 @@ func WithRaiseOnWait() RunNodeOption {
 }
 
 // RunNode schedules child as a sub-node of the currently-executing
-// dynamic node and returns its typed output. ctx must be the
-// context passed into the enclosing dynamic node's body (it carries
-// the sub-scheduler used to schedule the child).
+// dynamic node and returns its typed output. ctx must carry the enclosing
+// dynamic node's sub-scheduler. The child inherits the dynamic node's
+// cancellation and deadline. It uses the caller's run lineage when present
+// and otherwise keeps the dynamic node's lineage.
 //
 // On failure:
 //   - errors.Is(err, ErrNodeInterrupted): child paused for HITL.
@@ -149,6 +152,7 @@ func RunNode[OUT any](ctx agent.Context, child Node, input any, opts ...RunNodeO
 	for _, opt := range opts {
 		opt(&o)
 	}
+	o.callerLineage = adkcontext.LineageNodeFromContext(ctx)
 
 	rawOut, err := ss.RunNode(child, input, o)
 	if err != nil {
