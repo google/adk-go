@@ -21,8 +21,14 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/exp/contextfilter"
+	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 )
 
 func user(text string) *genai.Content {
@@ -230,5 +236,215 @@ func TestCustomFilterErrorFailsModelCall(t *testing.T) {
 	want := []*genai.Content{user("u1"), modelText("m1"), user("u2"), modelText("m2")}
 	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestCustomFilterIsolation(t *testing.T) {
+	errFilter := errors.New("filter error")
+	for _, fail := range []bool{true, false} {
+		t.Run(map[bool]string{true: "error", false: "success"}[fail], func(t *testing.T) {
+			original := []*genai.Content{user("original"), response("tool", "id")}
+			original[1].Parts[0].FunctionResponse.Response["result"] = map[string]any{"nested": []any{"original"}}
+			p, err := contextfilter.New(contextfilter.Config{CustomFilter: func(cs []*genai.Content) ([]*genai.Content, error) {
+				cs[0].Parts[0].Text = "changed"
+				cs[1].Parts[0].FunctionResponse.Response["result"].(map[string]any)["nested"].([]any)[0] = "changed"
+				if fail {
+					return nil, errFilter
+				}
+				return cs, nil
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &model.LLMRequest{Contents: original}
+			_, err = p.BeforeModelCallback()(nil, req)
+			if fail && !errors.Is(err, errFilter) || !fail && err != nil {
+				t.Fatalf("callback error = %v", err)
+			}
+			if original[0].Parts[0].Text != "original" {
+				t.Error("filter mutated original text")
+			}
+			if original[1].Parts[0].FunctionResponse.Response["result"].(map[string]any)["nested"].([]any)[0] != "original" {
+				t.Error("filter mutated original nested response")
+			}
+			if !fail && (req.Contents[0].Parts[0].Text != "changed" || req.Contents[1].Parts[0].FunctionResponse.Response["result"].(map[string]any)["nested"].([]any)[0] != "changed") {
+				t.Error("filter edits not applied to request")
+			}
+		})
+	}
+}
+
+func TestCustomFilterRunnerHistoryIsolation(t *testing.T) {
+	for _, fail := range []bool{true, false} {
+		t.Run(map[bool]string{true: "error", false: "success"}[fail], func(t *testing.T) {
+			errFilter := errors.New("filter error")
+			svc := session.InMemoryService()
+			created, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "session"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			contents := []*genai.Content{user("original"), call("tool", "id"), response("tool", "id")}
+			contents[2].Parts[0].FunctionResponse.Response["result"] = map[string]any{"nested": []any{"original"}}
+			for i, c := range contents {
+				ev := session.NewEvent(t.Context(), "previous")
+				ev.Author = "user"
+				if i == 1 {
+					ev.Author = "agent"
+				}
+				ev.Content = c
+				if err := svc.AppendEvent(t.Context(), created.Session, ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p, err := contextfilter.New(contextfilter.Config{CustomFilter: func(cs []*genai.Content) ([]*genai.Content, error) {
+				cs[0].Parts[0].Text = "changed"
+				for _, c := range cs {
+					for _, part := range c.Parts {
+						if part.FunctionResponse != nil {
+							part.FunctionResponse.Response["result"].(map[string]any)["nested"].([]any)[0] = "changed"
+						}
+					}
+				}
+				if fail {
+					return nil, errFilter
+				}
+				return cs, nil
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mock := &testutil.MockModel{Responses: []*genai.Content{modelText("done")}}
+			a, err := llmagent.New(llmagent.Config{Name: "agent", Model: mock})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := runner.New(runner.Config{AppName: "app", Agent: a, SessionService: svc, PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var runErr error
+			for _, e := range r.Run(t.Context(), "user", "session", user("next"), agent.RunConfig{}) {
+				if e != nil {
+					runErr = e
+				}
+			}
+			if fail && !errors.Is(runErr, errFilter) || !fail && runErr != nil {
+				t.Fatalf("Run error = %v", runErr)
+			}
+			got, err := svc.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "user", SessionID: "session"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			events := got.Session.Events()
+			if events.At(0).Content.Parts[0].Text != "original" || events.At(2).Content.Parts[0].FunctionResponse.Response["result"].(map[string]any)["nested"].([]any)[0] != "original" {
+				t.Error("filter mutated persisted history")
+			}
+			if !fail {
+				if len(mock.Requests) != 1 {
+					t.Fatalf("model requests = %d, want 1", len(mock.Requests))
+				}
+				request := mock.Requests[0]
+				if request.Contents[0].Parts[0].Text != "changed" || request.Contents[2].Parts[0].FunctionResponse.Response["result"].(map[string]any)["nested"].([]any)[0] != "changed" {
+					t.Error("filter edits did not reach model request")
+				}
+			}
+		})
+	}
+}
+
+type (
+	privatePayload struct{ value *int }
+	privateScalar  struct{ value int }
+	namedPointer   *int
+	mapA           map[string]int
+	mapB           map[string]int
+)
+
+func TestCustomFilterCopyValues(t *testing.T) {
+	number := 7
+	values := make([]int, 1, 2)
+	values[:2][1] = 9
+	cycle := map[string]any{}
+	cycle["self"] = cycle
+	payload := map[string]any{"pointer": namedPointer(&number), "slice": values, "cycle": cycle, "nil": nil, "empty private ref": privatePayload{}, "private scalar": privateScalar{value: 4}}
+	input := response("tool", "id")
+	input.Parts[0].FunctionResponse.Response = payload
+	p, err := contextfilter.New(contextfilter.Config{CustomFilter: func(cs []*genai.Content) ([]*genai.Content, error) {
+		got := cs[0].Parts[0].FunctionResponse.Response
+		*got["pointer"].(namedPointer) = 8
+		got["slice"].([]int)[:2][1] = 10
+		got["cycle"].(map[string]any)["self"].(map[string]any)["added"] = true
+		return cs, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &model.LLMRequest{Contents: []*genai.Content{input}}
+	if _, err := p.BeforeModelCallback()(nil, req); err != nil {
+		t.Fatal(err)
+	}
+	if number != 7 || values[:2][1] != 9 || cycle["added"] != nil {
+		t.Error("filter mutated original payload")
+	}
+	got := req.Contents[0].Parts[0].FunctionResponse.Response
+	if *got["pointer"].(namedPointer) != 8 || got["slice"].([]int)[:2][1] != 10 || got["cycle"].(map[string]any)["added"] != true {
+		t.Error("copied payload lost filter changes or cycle")
+	}
+}
+
+func TestCustomFilterRejectsUncopyableValues(t *testing.T) {
+	n := 1
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"channel", make(chan int)},
+		{"channel in array", [1]any{make(chan int)}},
+		{"private reference", privatePayload{value: &n}},
+		{"reference map key", map[*int]string{&n: "value"}},
+		{"array map key with reference", map[[1]*int]string{{&n}: "value"}},
+		{"struct map key with reference", map[struct{ p *int }]string{{p: &n}: "value"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := response("tool", "id")
+			input.Parts[0].FunctionResponse.Response["result"] = tc.value
+			called := false
+			p, err := contextfilter.New(contextfilter.Config{CustomFilter: func(cs []*genai.Content) ([]*genai.Content, error) { called = true; return cs, nil }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &model.LLMRequest{Contents: []*genai.Content{input}}
+			if _, err := p.BeforeModelCallback()(nil, req); err == nil {
+				t.Error("expected copy error")
+			}
+			if called || req.Contents[0] != input {
+				t.Error("filter ran or request changed after copy failure")
+			}
+		})
+	}
+}
+
+func TestCustomFilterRejectsOverlappingValues(t *testing.T) {
+	values := []int{1, 2}
+	shared := mapA{"x": 1}
+	for _, payload := range []map[string]any{
+		{"a": values[:1], "b": values[:2]},
+		{"a": values, "b": &values[0]},
+		{"a": shared, "b": mapB(shared)},
+	} {
+		input := response("tool", "id")
+		input.Parts[0].FunctionResponse.Response = payload
+		called := false
+		p, err := contextfilter.New(contextfilter.Config{CustomFilter: func(cs []*genai.Content) ([]*genai.Content, error) { called = true; return cs, nil }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := &model.LLMRequest{Contents: []*genai.Content{input}}
+		if _, err := p.BeforeModelCallback()(nil, req); err == nil {
+			t.Error("expected error for overlapping values")
+		}
+		if called || req.Contents[0] != input {
+			t.Error("filter ran or request changed after copy failure")
+		}
 	}
 }
