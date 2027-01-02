@@ -471,15 +471,23 @@ func TestStoreListScope(t *testing.T) {
 	}
 
 	// Save flat, nested, parent+child, reserved-parent, and user-scoped artifacts.
-	for _, name := range []string{
+	// Colons in path segments denote NTFS Alternate Data Streams on Windows, so
+	// colon-containing non-prefix fixtures (user:user:nested.txt and user:shadow)
+	// are Unix-only.
+	names := []string{
 		"a.txt",
 		"doc",
 		"doc/nested.txt",
 		"metadata.json/report.txt",
 		"dir /file.txt",
 		"user:shared.txt",
-		"user:user:nested.txt",
-	} {
+	}
+	wantUser := []string{"user:shared.txt"}
+	if runtime.GOOS != "windows" {
+		names = append(names, "user:user:nested.txt")
+		wantUser = append(wantUser, "user:user:nested.txt")
+	}
+	for _, name := range names {
 		loc, err := layout.ResolveLocation("app", "alice", "s1", name)
 		if err != nil {
 			t.Fatalf("ResolveLocation(%q) failed: %v", name, err)
@@ -491,12 +499,15 @@ func TestStoreListScope(t *testing.T) {
 
 	// Add unpublished and unaddressable directories that ListScope must skip.
 	sessRoot := filepath.Join(root, filepath.FromSlash(sessScope.Path))
-	for _, dir := range []string{
+	dirs := []string{
 		filepath.Join(sessRoot, "unpublished", "versions", ".0.pending"),
 		filepath.Join(sessRoot, "metadata.json", "versions", "0"),
 		filepath.Join(sessRoot, " leading", "x", "versions", "0"),
-		filepath.Join(sessRoot, "user:shadow", "versions", "0"),
-	} {
+	}
+	if runtime.GOOS != "windows" {
+		dirs = append(dirs, filepath.Join(sessRoot, "user:shadow", "versions", "0"))
+	}
+	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatalf("MkdirAll(%s) failed: %v", dir, err)
 		}
@@ -520,7 +531,6 @@ func TestStoreListScope(t *testing.T) {
 		t.Fatalf("ListScope(user) failed: %v", err)
 	}
 	slices.Sort(gotUser)
-	wantUser := []string{"user:shared.txt", "user:user:nested.txt"}
 	if !slices.Equal(gotUser, wantUser) {
 		t.Errorf("ListScope(user) = %v, want %v", gotUser, wantUser)
 	}
