@@ -80,12 +80,12 @@ import (
 // Agents is flat, keyed by agent name, and holds only LLM agents. So
 // RootAgentName is not one of its keys when the root agent is of another kind.
 //
-// It is not guaranteed that agent names are unique across an app.
-// For example, agents in two different subworkflows can share one.
-// When two LLM agents share a name, Agents describes only one of them and logs the clash.
-// Which one is described is non-deterministic, because the agents of
-// a nested workflow are visited in no fixed order. The agents below the other
-// one are still described.
+// If two LLM agents share a name, Agents describes the first one visited.
+// The handler logs the clash and still visits the other agent's descendants.
+//
+// The walk is depth-first, visiting sub-agents in their listed order before
+// workflow nodes. In each workflow, including nested ones, nodes are visited
+// in order of first appearance in the declared edges, source before target.
 type AppInfo struct {
 	Name          string                `json:"name"`
 	RootAgentName string                `json:"rootAgentName"`
@@ -232,10 +232,6 @@ func llmSubAgents(a agent.Agent) []string {
 // SubAgents, so following SubAgents alone reports nothing for a graph-rooted
 // app.
 func children(a agent.Agent) []agent.Agent {
-	// TODO: make agent name clashes deterministic. A nested workflow's
-	// agents come in map order (workflow's graph.allEdges ranges over its
-	// successors map), so which of two agents sharing a name is described can
-	// change between requests.
 	return slices.Concat(a.SubAgents(), workflowwalk.WalkAgents(workflowEdges(a)))
 }
 

@@ -773,6 +773,58 @@ func TestBuildNameClash(t *testing.T) {
 	}
 }
 
+func TestBuildNestedWorkflowNameClashes(t *testing.T) {
+	logs := captureLog(t)
+	node := func(name, description string) workflow.Node {
+		t.Helper()
+		a := newLLMAgent(t, llmagent.Config{Name: name, Description: description})
+		n, err := workflow.NewAgentNode(a, workflow.NodeConfig{})
+		if err != nil {
+			t.Fatalf("workflow.NewAgentNode failed: %v", err)
+		}
+		return n
+	}
+	inner, err := workflow.NewWorkflowNode("inner", workflow.Chain(workflow.Start,
+		node("writer", "inner"), node("editor", "inner")))
+	if err != nil {
+		t.Fatalf("workflow.NewWorkflowNode failed: %v", err)
+	}
+
+	// The inner workflow falls between the outer writer and editor. Grouping
+	// edges by source puts it before both or after both, so one clash always
+	// picks the wrong agent regardless of map iteration order.
+	bridge := node("bridge", "outer")
+	edges := []workflow.Edge{
+		{From: workflow.Start, To: bridge},
+		{From: workflow.Start, To: node("writer", "outer")},
+		{From: bridge, To: inner},
+		{From: workflow.Start, To: node("editor", "outer")},
+	}
+	outer, err := workflow.NewWorkflowNode("outer", edges)
+	if err != nil {
+		t.Fatalf("workflow.NewWorkflowNode failed: %v", err)
+	}
+	slices.Reverse(edges) // The caller may reuse the slice after construction.
+	root, err := workflowagent.New(workflowagent.Config{
+		Name:  "root",
+		Edges: workflow.Chain(workflow.Start, outer),
+	})
+	if err != nil {
+		t.Fatalf("workflowagent.New failed: %v", err)
+	}
+
+	agents := build(t.Context(), "test_app", root).Agents
+	if got := agents["writer"]; got == nil || got.Description != "outer" {
+		t.Error("expected the outer writer to win the name clash")
+	}
+	if got := agents["editor"]; got == nil || got.Description != "inner" {
+		t.Error("expected the inner editor to win the name clash")
+	}
+	if got := strings.Count(logs.String(), "two different agents are named"); got != 2 {
+		t.Errorf("logged %d name clashes, want 2", got)
+	}
+}
+
 // TestBuildTellsAgentKindsApartByIdentity covers every kind of agent the ADK
 // constructors build. Two different agents of one kind share a name, and each
 // holds its own LLM agent. Were the walk to tell them apart by name, it would

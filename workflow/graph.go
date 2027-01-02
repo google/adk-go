@@ -21,6 +21,10 @@ type graph struct {
 	successors    map[Node][]Edge
 	predecessors  map[Node][]Edge
 	isRootWrapper bool
+
+	// Only nested workflows keep this snapshot for app-info. The successor
+	// index loses declaration order across edges from different sources.
+	walkEdges []Edge
 }
 
 // newGraph indexes edges by source and target node so successor

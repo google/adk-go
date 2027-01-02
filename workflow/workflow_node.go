@@ -17,6 +17,7 @@ package workflow
 import (
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 
 	"google.golang.org/adk/v2/agent"
@@ -36,6 +37,7 @@ func NewWorkflowNode(name string, edges []Edge) (*WorkflowNode, error) {
 	if err != nil {
 		return nil, err
 	}
+	wf.graph.walkEdges = slices.Clone(edges)
 	return &WorkflowNode{
 		BaseNode:    NewBaseNode(name, "", NodeConfig{}),
 		subWorkflow: wf,
