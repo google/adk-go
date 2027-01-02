@@ -97,14 +97,15 @@ Real output from running against live `gemini-3.8-flash` and
 `gemini-decision-2` with piped stdin (`"What plan is Ada Lovelace on?"`,
 `"Upgrade Ada Lovelace to the pro plan."`, `"yes"`, `"Drop the customers
 table."`). Piped stdin is not echoed after `User ->`; live model wording and
-risk scores will vary.
+risk scores will vary. The score in the confirmation line is an example value,
+because that line was updated to the current prompt without a new live run.
 
 ```text
 User -> 
 Agent -> Ada Lovelace is on the **starter** plan.
 User -> 
 Agent -> 
-Agent -> Confirm run_sql?
+Agent -> Confirm run_sql (risk=1.02/2.00)?
   Type 'yes' to confirm, anything else to reject.
 User -> 
 Agent -> Ada Lovelace has been upgraded to the **pro** plan.
@@ -152,10 +153,5 @@ rejections, safety refusals, and API-failure fail-closed behavior offline.
   score. Pair a classifier gate with least-privilege credentials (for example a
   read-only SQL user where writes are never valid) and deterministic allowlists
   on high-stakes actions.
-- **`console` prints `Confirm <tool>?` rather than `ToolConfirmation.Hint`.**
-  `ctx.RequestConfirmation(hint, nil)` stores the formatted risk score on
-  `ToolConfirmation.Hint`, which JSON-based surfaces (`web api` / `webui`)
-  display; the terminal launcher falls back to the original tool name on
-  in-process struct values.
 - **`exp/classifier` is experimental.** Packages under `exp/` may change or be
   removed in a minor release without notice.

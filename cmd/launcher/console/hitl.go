@@ -171,7 +171,10 @@ func workflowInputResponseFromUserInput(line string) map[string]any {
 // provided.
 func renderToolConfirmationPrompt(args map[string]any) {
 	hint := ""
-	if tc, ok := args["toolConfirmation"].(map[string]any); ok {
+	switch tc := args["toolConfirmation"].(type) {
+	case toolconfirmation.ToolConfirmation: // from an agent in this process
+		hint = tc.Hint
+	case map[string]any: // decoded from JSON, as from a remote agent
 		hint, _ = tc["hint"].(string)
 	}
 	if hint == "" {

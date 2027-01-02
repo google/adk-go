@@ -25,10 +25,15 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/agent/workflowagent"
+	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/adk/v2/workflow"
 )
@@ -472,6 +477,79 @@ func TestRenderWorkflowInputPrompt_PayloadFormatting(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRenderToolConfirmationPrompt(t *testing.T) {
+	original := &genai.FunctionCall{Name: "transfer_money"}
+	tests := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{
+			name: "hint decoded from JSON",
+			args: map[string]any{
+				"originalFunctionCall": original,
+				"toolConfirmation":     map[string]any{"hint": "Transfer 900 EUR?"},
+			},
+			want: "Agent -> Transfer 900 EUR?\n",
+		},
+		{
+			name: "no hint falls back to the tool name",
+			args: map[string]any{
+				"originalFunctionCall": original,
+				"toolConfirmation":     toolconfirmation.ToolConfirmation{},
+			},
+			want: "Agent -> Confirm transfer_money?\n",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out := captureStdout(t, func() { renderToolConfirmationPrompt(tc.args) })
+			if !strings.HasPrefix(out, tc.want) {
+				t.Errorf("renderToolConfirmationPrompt() printed %q, want prefix %q", out, tc.want)
+			}
+		})
+	}
+}
+
+// TestConsoleShowsToolConfirmationHint runs a tool that asks for a
+// confirmation, so that the prompt is rendered from the arguments the
+// flow emits and not from a hand-written map.
+func TestConsoleShowsToolConfirmationHint(t *testing.T) {
+	transfer, err := functiontool.New(functiontool.Config{Name: "transfer_money"},
+		func(ctx agent.Context, _ struct{}) (struct{}, error) {
+			if ctx.ToolConfirmation() != nil {
+				return struct{}{}, nil
+			}
+			return struct{}{}, ctx.RequestConfirmation("Transfer 900 EUR?", nil)
+		})
+	if err != nil {
+		t.Fatalf("functiontool.New() error = %v", err)
+	}
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "test",
+		Tools: []tool.Tool{transfer},
+		Model: &testutil.MockModel{Responses: []*genai.Content{
+			{Role: genai.RoleModel, Parts: []*genai.Part{
+				{FunctionCall: &genai.FunctionCall{Name: "transfer_money", ID: "call"}},
+			}},
+			genai.NewContentFromText("Done.", genai.RoleModel),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+
+	out := runConsole(t, config, "pay\nyes\n", "-streaming_mode", "none")
+
+	if want := "Agent -> Transfer 900 EUR?\n"; !strings.Contains(out, want) {
+		t.Errorf("console output is missing the hint %q\nfull output:\n%s", want, out)
+	}
+	if want := "Done."; !strings.Contains(out, want) {
+		t.Errorf("console output is missing the answer %q after the confirmation\nfull output:\n%s", want, out)
 	}
 }
 
