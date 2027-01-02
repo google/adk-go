@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"sync"
 	"testing"
 
 	"google.golang.org/genai"
@@ -189,5 +190,135 @@ func TestWorkflowAgentRunLineage(t *testing.T) {
 	}
 	if _, ok := outer.Parent(); ok || outer == (agent.RunLineage{}) {
 		t.Error("workflow agent must be the root")
+	}
+}
+
+func TestRunNodeLineageConcurrentCallers(t *testing.T) {
+	newAgent := func(name string, run func(agent.InvocationContext)) agent.Agent {
+		t.Helper()
+		a, err := agent.New(agent.Config{
+			Name: name,
+			Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				run(ctx)
+				return func(func(*session.Event, error) bool) {}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	var flow agent.RunLineage
+	var workers [2]agent.Agent
+	var callers, leaves [2]agent.RunLineage
+	var ready sync.WaitGroup
+	ready.Add(len(workers))
+	for i := range workers {
+		leaf := newWalkAgentNode(t, newAgent("leaf", func(ctx agent.InvocationContext) {
+			leaves[i], _ = agent.RunLineageFromContext(ctx)
+		}))
+		workers[i] = newAgent("worker", func(ctx agent.InvocationContext) {
+			callers[i], _ = agent.RunLineageFromContext(ctx)
+			// Keep both same-named activations open before either dispatches.
+			ready.Done()
+			ready.Wait()
+			if _, err := workflow.RunNode[any](agent.Promote(ctx), leaf, nil); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	node := workflow.NewDynamicNode("dispatch", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+		flow, _ = agent.RunLineageFromContext(ctx)
+		var wg sync.WaitGroup
+		for _, worker := range workers {
+			wg.Go(func() {
+				for _, err := range worker.Run(ctx) {
+					if err != nil {
+						t.Error(err)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		return "done", nil
+	}, workflow.NodeConfig{})
+	wa, err := workflowagent.New(workflowagent.Config{
+		Name:  "flow",
+		Edges: workflow.Chain(workflow.Start, node),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range wa.Run(newRunnableNodeContext(t, wa)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if callers[0] == callers[1] {
+		t.Fatal("same-named workers must have distinct lineages")
+	}
+	for i, leaf := range leaves {
+		parent, ok := leaf.Parent()
+		if !ok || parent != callers[i] {
+			t.Errorf("leaf %d did not inherit its launching worker", i)
+		}
+		if grandparent, ok := parent.Parent(); !ok || grandparent != flow {
+			t.Errorf("leaf %d did not inherit the workflow through its worker", i)
+		}
+	}
+}
+
+type lineageInvocation struct {
+	agent.InvocationContext
+	t *testing.T
+}
+
+func (lineageInvocation) InvocationID() string { return "decorated" }
+
+func (d lineageInvocation) WithICDelta(delta *agent.InvocationContextDelta) agent.InvocationContext {
+	if delta != nil && delta.Branch != nil && delta.Context != nil {
+		d.t.Error("branch delta rebound the context without a new caller lineage")
+	}
+	d.InvocationContext = d.InvocationContext.WithICDelta(delta)
+	return d
+}
+
+func TestWorkflowRunLineageInvocationDecorator(t *testing.T) {
+	ctx := lineageInvocation{newRunnableNodeContext(t, newWalkAgent(t, "outer")), t}
+	var flow agent.RunLineage
+	var calls int
+	probe := workflow.NewFunctionNode("probe", func(c agent.Context, _ any) (string, error) {
+		calls++
+		if child, ok := agent.RunLineageFromContext(c); !ok || child != flow {
+			t.Error("the dynamic node and its child must share the workflow lineage")
+		}
+		if c.InvocationID() != ctx.InvocationID() {
+			t.Error("RunNode dropped the invocation decorator")
+		}
+		return "done", nil
+	}, workflow.NodeConfig{})
+	node := workflow.NewDynamicNode("dispatch", func(c agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+		flow, _ = agent.RunLineageFromContext(c)
+		if c.InvocationID() != ctx.InvocationID() {
+			t.Error("binding the workflow lineage dropped the invocation decorator")
+		}
+		// Neither a matching lineage nor an absent one needs a new binding.
+		if _, err := workflow.RunNode[string](c, probe, nil); err != nil {
+			return "", err
+		}
+		return workflow.RunNode[string](c.WithAgentContext(t.Context()), probe, nil)
+	}, workflow.NodeConfig{})
+	w, err := workflow.New("flow", workflow.Chain(workflow.Start, node))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range w.Run(ctx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 2 {
+		t.Errorf("probe ran %d times, want 2", calls)
 	}
 }

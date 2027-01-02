@@ -25,6 +25,35 @@ import (
 	"google.golang.org/adk/v2/internal/testutil"
 )
 
+func TestSingleTurnSubAgent_RunLineage(t *testing.T) {
+	var chat, sub agent.RunLineage
+	capture := func(dst *agent.RunLineage) agent.BeforeAgentCallback {
+		return func(ctx agent.Context) (*genai.Content, error) {
+			*dst, _ = agent.RunLineageFromContext(ctx)
+			return nil, nil
+		}
+	}
+	worker := makeLLMAgent(t, "worker", withMode(llmagent.ModeSingleTurn), func(c *llmagent.Config) {
+		c.BeforeAgentCallbacks = []agent.BeforeAgentCallback{capture(&sub)}
+	})
+	coordinator := makeLLMAgent(t, "coordinator", withMode(llmagent.ModeChat), func(c *llmagent.Config) {
+		c.BeforeAgentCallbacks = []agent.BeforeAgentCallback{capture(&chat)}
+		c.SubAgents = []agent.Agent{worker}
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			fcContent("call", worker.Name(), map[string]any{"request": "hello"}),
+			genai.NewContentFromText("done", genai.RoleModel),
+		}}
+	})
+	for _, err := range testutil.NewTestAgentRunner(t, coordinator).Run(t, "session", "run") {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if parent, ok := sub.Parent(); !ok || parent != chat {
+		t.Error("SingleTurnTool did not preserve the calling coordinator's lineage")
+	}
+}
+
 // A root chat agent that calls a single_turn sub-agent gets the sub-agent's
 // output once, in the function response. The sub-agent's own events live on
 // the tool's sub-branch and must not come back in later turns.

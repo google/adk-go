@@ -41,8 +41,11 @@ func TestWithNewRunLineage(t *testing.T) {
 }
 
 func TestInvalidRunLineageNode(t *testing.T) {
-	ctx, _ := WithNewRunLineage(t.Context())
-	for _, node := range []*RunLineageNode{nil, {}} {
+	ctx, parent := WithNewRunLineage(t.Context())
+	for _, node := range []*RunLineageNode{nil, {}, {parent: parent, valid: false}} {
+		if ParentRunLineageNode(node) != nil {
+			t.Error("invalid node exposed a parent")
+		}
 		if BindRunLineage(ctx, node) != ctx {
 			t.Error("invalid node shadowed the current run")
 		}

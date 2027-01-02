@@ -39,9 +39,10 @@ type RunLineageNode struct {
 	valid  bool // A zero node created through reflection does not represent a run.
 }
 
-// ParentRunLineageNode returns the enclosing run, or nil for a root or nil node.
+// ParentRunLineageNode returns the enclosing run, or nil for a root, nil,
+// or invalid node.
 func ParentRunLineageNode(n *RunLineageNode) *RunLineageNode {
-	if n == nil {
+	if n == nil || !n.valid {
 		return nil
 	}
 	return n.parent

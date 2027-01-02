@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adkcontext"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
 )
@@ -318,13 +319,20 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		childScope = childPath
 	}
 
+	// An agent may have started since the dynamic node captured parentCtx.
+	// Carry just its lineage so the activation still controls cancellation.
+	icDelta := &agent.InvocationContextDelta{Branch: &childBranch, IsolationScope: &childScope}
+	if opts.callerLineage != nil && opts.callerLineage != adkcontext.LineageNodeFromContext(s.parentCtx) {
+		bound := adkcontext.BindRunLineage(s.parentCtx, opts.callerLineage)
+		icDelta.Context = &bound
+	}
 	var ss agent.DynamicSubScheduler = s
 	delta := &agent.CommonContextDelta{
 		Path:                   &childPath,
 		RunID:                  &runID,
 		SubScheduler:           &ss,
 		OutputForAncestors:     &childAncestors,
-		InvocationContextDelta: &agent.InvocationContextDelta{Branch: &childBranch, IsolationScope: &childScope},
+		InvocationContextDelta: icDelta,
 	}
 
 	childCtx := s.parentCtx.WithDelta(delta)

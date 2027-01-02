@@ -21,13 +21,22 @@ import (
 )
 
 // RunLineage identifies one execution of [Agent.Run] or one workflow run.
-// Each execution of Workflow.Run, Workflow.RunNode or Workflow.Resume creates
-// a lineage, except for the synthetic workflow around a standalone agent.
+// Each traversal of the iter.Seq2 returned by [Agent.Run] creates a new
+// lineage, even when iterating the same sequence again.
+//
+// Each execution of workflow.Workflow.Run, workflow.Workflow.RunNode or
+// workflow.Workflow.Resume creates a lineage, except for the synthetic
+// workflow around a standalone agent. Nodes and their retries share the
+// workflow run's lineage until they enter another agent or workflow.
 //
 // The body and callbacks of one activation share the same lineage, including
-// before-agent, after-agent, agent-error, model and tool callbacks. Workflow
-// nodes share their workflow's lineage until they enter another agent or
-// workflow. Repeated and concurrent runs of the same agent have distinct values.
+// before-agent, after-agent, agent-error, model and tool callbacks.
+// Concurrent runs of the same agent have distinct values.
+//
+// runner.Runner.RunLive calls the agent's RunLive method directly, so live
+// streaming runs create no lineage. The outer chat loop dispatches
+// llmagent.ModeTask sub-agents outside [Agent.Run]. They inherit the outer
+// context's lineage instead of the coordinator turn's lineage.
 //
 // A RunLineage is immutable and comparable with ==. It can be used as a map
 // key within one process. Its identity cannot be serialized or persisted.
