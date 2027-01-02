@@ -946,7 +946,7 @@ func TestConsoleHITLSessionTranscript(t *testing.T) {
 		"Agent -> Ada Lovelace (ID 1) is currently on the starter plan.",
 		"User -> ",
 		"Agent -> ",
-		"Agent -> Confirm run_sql?",
+		"Agent -> Confirm run_sql (risk=1.02/2.00)?",
 		"  Type 'yes' to confirm, anything else to reject.",
 		"User -> ",
 		"Agent -> Done — Ada Lovelace has been upgraded to the pro plan.",
