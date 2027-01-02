@@ -63,7 +63,9 @@ type Config struct {
 
 	// CustomFilter, if set, is applied to a copy of the contents after the
 	// truncation. If it returns an error, the request's contents are left
-	// unchanged and the model call fails with that error.
+	// unchanged and the model call fails with that error. If the contents contain
+	// a value that cannot be safely copied, the filter is not called and the
+	// model call fails.
 	CustomFilter func(contents []*genai.Content) ([]*genai.Content, error)
 
 	// Name is the plugin name. It defaults to [DefaultName].
@@ -111,7 +113,11 @@ func filter(cfg Config, contents []*genai.Content) ([]*genai.Content, error) {
 		}
 	}
 	if cfg.CustomFilter != nil {
-		return cfg.CustomFilter(slices.Clone(contents))
+		copied, err := copyContents(contents)
+		if err != nil {
+			return nil, err
+		}
+		return cfg.CustomFilter(copied)
 	}
 	return contents, nil
 }
