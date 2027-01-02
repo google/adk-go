@@ -100,8 +100,7 @@ func (w *Workflow) Resume(
 			return
 		}
 
-		s := newScheduler(ctx, w.graph, w.maxConcurrency)
-		s.workflowName = w.name
+		s := w.newScheduler(ctx)
 		s.state = state
 		defer s.cleanup()
 

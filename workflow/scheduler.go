@@ -28,6 +28,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adkcontext"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -85,6 +86,8 @@ type scheduler struct {
 
 	// Per-node cancel funcs. Owned by the consumer goroutine.
 	runCancels map[string]context.CancelFunc
+
+	lineage *adkcontext.RunLineageNode
 
 	// nodesCtx is the parent of every per-node context, and cancelNodes
 	// cancels it. A detached RunNode child runs under its node's context
@@ -472,6 +475,14 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 	var dss agent.DynamicSubScheduler
 	if s.nodesCtx == nil {
 		s.nodesCtx, s.cancelNodes = s.parentCtx.WithAgentCancel()
+		if s.lineage != nil {
+			// A decorator may return a tool or callback wrapper from
+			// WithAgentCancel. Both forward WithDelta and return nil from WithAgentContext.
+			bound := adkcontext.BindRunLineage(s.nodesCtx, s.lineage)
+			s.nodesCtx = s.nodesCtx.WithDelta(&agent.CommonContextDelta{
+				InvocationContextDelta: &agent.InvocationContextDelta{Context: &bound},
+			})
+		}
 	}
 	perNodeCtx := s.nodesCtx.WithDelta(&agent.CommonContextDelta{
 		ResumeInputs: &resumeInputs,
