@@ -74,12 +74,74 @@ func TestNames(t *testing.T) {
 			name: "LongRunningToolIDs",
 			want: "long_running_tool_i_ds", // special case, handled by exception - see pathName
 		},
+		{
+			name: "город",
+			want: "город",
+		},
+		{
+			name: "größe",
+			want: "größe",
+		},
+		{
+			name: "名前",
+			want: "名前",
+		},
+		{
+			name: "ИмяКлиента",
+			want: "имя_клиента",
+		},
+		{
+			name: "НомерID",
+			want: "номер_id",
+		},
+		{
+			name: "Ⱥbc",
+			want: "ⱥbc", // lowercase form is longer in bytes
+		},
+		{
+			name: "İstanbul",
+			want: "istanbul", // lowercase form is shorter in bytes
+		},
 	}
 	for _, tt := range tests {
 		snake := convertName("", tt.name)
 		if snake != tt.want {
 			t.Errorf("convertName(%q) = %q, want %q", tt.name, snake, tt.want)
 		}
+	}
+}
+
+// TestStreamedNonASCIIFieldNames checks that non-ASCII JSON field names are
+// converted to snake_case with their letters intact.
+func TestStreamedNonASCIIFieldNames(t *testing.T) {
+	type address struct {
+		City string `json:"город"`
+	}
+	type client struct {
+		Name string `json:"имяКлиента"`
+	}
+	ev := session.Event{
+		Output:  address{City: "Москва"},
+		Actions: session.EventActions{StateDelta: map[string]any{"client": client{Name: "Анна"}}},
+	}
+	rw := httptest.NewRecorder()
+	if err := EmitJSON(rw, *EventForStream(&ev)); err != nil {
+		t.Fatalf("EmitJSON() failed: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(rw.Body.Bytes(), &got); err != nil {
+		t.Fatalf("json.Unmarshal(%d-byte body) failed: %v", rw.Body.Len(), err)
+	}
+	if diff := cmp.Diff(map[string]any{"город": "Москва"}, got["output"]); diff != "" {
+		t.Errorf("output mismatch (-want +got):\n%s", diff)
+	}
+	actions, ok := got["actions"].(map[string]any)
+	if !ok {
+		t.Fatalf("actions is %T, want map[string]any", got["actions"])
+	}
+	want := map[string]any{"client": map[string]any{"имя_клиента": "Анна"}}
+	if diff := cmp.Diff(want, actions["state_delta"]); diff != "" {
+		t.Errorf("actions.state_delta mismatch (-want +got):\n%s", diff)
 	}
 }
 
